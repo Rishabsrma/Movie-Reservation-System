@@ -1,0 +1,143 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum ReservationStatus {
+  ACTIVE
+  CANCELLED
+}
+
+model User {
+  id           Int           @id @default(autoincrement())
+  email        String        @unique
+  passwordHash String        @map("password_hash")
+  name         String
+  role         Role          @default(USER)
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  reservations Reservation[]
+
+  @@map("users")
+}
+
+model Genre {
+  id     Int          @id @default(autoincrement())
+  name   String       @unique
+  movies MovieGenre[]
+
+  @@map("genres")
+}
+
+model Movie {
+  id              Int          @id @default(autoincrement())
+  title           String
+  description     String
+  posterUrl       String       @map("poster_url")
+  durationMinutes Int          @map("duration_minutes")
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime     @updatedAt @map("updated_at") @db.Timestamptz
+  genres          MovieGenre[]
+  showtimes       Showtime[]
+
+  @@map("movies")
+}
+
+model MovieGenre {
+  movieId Int   @map("movie_id")
+  genreId Int   @map("genre_id")
+  movie   Movie @relation(fields: [movieId], references: [id], onDelete: Cascade)
+  genre   Genre @relation(fields: [genreId], references: [id], onDelete: Cascade)
+
+  @@id([movieId, genreId])
+  @@index([genreId])
+  @@map("movie_genres")
+}
+
+model Hall {
+  id        Int        @id @default(autoincrement())
+  name      String     @unique
+  seats     Seat[]
+  showtimes Showtime[]
+
+  @@map("halls")
+}
+
+model Seat {
+  id               Int               @id @default(autoincrement())
+  hallId           Int               @map("hall_id")
+  row              String
+  number           Int
+  hall             Hall              @relation(fields: [hallId], references: [id], onDelete: Cascade)
+  reservationSeats ReservationSeat[]
+
+  @@unique([hallId, row, number])
+  @@map("seats")
+}
+
+/// A screening of a movie in a hall. `endsAt` = start + duration + cleaning buffer.
+/// A Postgres exclusion constraint (see migrations) stops two showtimes overlapping in the same hall.
+model Showtime {
+  id               Int               @id @default(autoincrement())
+  movieId          Int               @map("movie_id")
+  hallId           Int               @map("hall_id")
+  startsAt         DateTime          @map("starts_at") @db.Timestamptz
+  endsAt           DateTime          @map("ends_at") @db.Timestamptz
+  price            Decimal           @db.Decimal(10, 2)
+  createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz
+  movie            Movie             @relation(fields: [movieId], references: [id], onDelete: Restrict)
+  hall             Hall              @relation(fields: [hallId], references: [id], onDelete: Restrict)
+  reservations     Reservation[]
+  reservationSeats ReservationSeat[]
+
+  @@index([startsAt])
+  @@index([movieId])
+  @@index([hallId, startsAt])
+  @@map("showtimes")
+}
+
+model Reservation {
+  id          Int               @id @default(autoincrement())
+  userId      Int               @map("user_id")
+  showtimeId  Int               @map("showtime_id")
+  status      ReservationStatus @default(ACTIVE)
+  totalPrice  Decimal           @map("total_price") @db.Decimal(10, 2)
+  /// Snapshot of seat labels (e.g. ["A1","A2"]) so cancelled reservations still show what was booked.
+  seatLabels  String[]          @map("seat_labels")
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz
+  cancelledAt DateTime?         @map("cancelled_at") @db.Timestamptz
+  user        User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  showtime    Showtime          @relation(fields: [showtimeId], references: [id], onDelete: Restrict)
+  seats       ReservationSeat[]
+
+  @@index([userId])
+  @@index([showtimeId, status])
+  @@map("reservations")
+}
+
+/// One row per seat held by an ACTIVE reservation.
+/// UNIQUE(showtime_id, seat_id) is what makes double-booking impossible: if two requests race
+/// for the same seat, the database rejects the second insert. Rows are deleted on cancellation,
+/// which frees the seat again.
+model ReservationSeat {
+  id            Int         @id @default(autoincrement())
+  reservationId Int         @map("reservation_id")
+  showtimeId    Int         @map("showtime_id")
+  seatId        Int         @map("seat_id")
+  price         Decimal     @db.Decimal(10, 2)
+  reservation   Reservation @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+  showtime      Showtime    @relation(fields: [showtimeId], references: [id], onDelete: Restrict)
+  seat          Seat        @relation(fields: [seatId], references: [id], onDelete: Restrict)
+
+  @@unique([showtimeId, seatId])
+  @@index([reservationId])
+  @@map("reservation_seats")
+}
