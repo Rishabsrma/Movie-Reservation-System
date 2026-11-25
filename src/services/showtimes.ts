@@ -1,0 +1,156 @@
+import { prisma, Prisma } from "../db.js";
+import { config } from "../config.js";
+import { badRequest, conflict, notFound } from "../lib/http-error.js";
+import { isConstraintViolation } from "../lib/db-errors.js";
+
+const OVERLAP_CONSTRAINT = "showtimes_no_overlap_per_hall";
+
+type Tx = Prisma.TransactionClient;
+
+/** A showtime occupies the hall for the movie's duration plus a cleaning buffer. */
+export function computeEndsAt(startsAt: Date, durationMinutes: number): Date {
+  return new Date(startsAt.getTime() + (durationMinutes + config.SHOWTIME_BUFFER_MINUTES) * 60_000);
+}
+
+/** Finds a showtime in the same hall whose [start, end) window overlaps the given one. */
+async function findOverlap(tx: Tx, hallId: number, startsAt: Date, endsAt: Date, excludeId?: number) {
+  return tx.showtime.findFirst({
+    where: {
+      hallId,
+      id: excludeId ? { not: excludeId } : undefined,
+      startsAt: { lt: endsAt },
+      endsAt: { gt: startsAt },
+    },
+    include: { movie: { select: { title: true } } },
+  });
+}
+
+function overlapError(other: { id: number; startsAt: Date; endsAt: Date; movie: { title: string } }) {
+  return conflict("Hall is already booked for an overlapping showtime", {
+    showtimeId: other.id,
+    movie: other.movie.title,
+    startsAt: other.startsAt,
+    endsAt: other.endsAt,
+  });
+}
+
+/**
+ * The explicit overlap query gives a friendly error message; the exclusion constraint in the
+ * database is the real guarantee (it also catches two admins scheduling at the same moment).
+ */
+async function withOverlapGuard<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (isConstraintViolation(err, OVERLAP_CONSTRAINT)) {
+      throw conflict("Hall is already booked for an overlapping showtime");
+    }
+    throw err;
+  }
+}
+
+export async function createShowtime(input: { movieId: number; hallId: number; startsAt: Date; price: number }) {
+  if (input.startsAt.getTime() <= Date.now()) throw badRequest("Showtime must start in the future");
+
+  return withOverlapGuard(() =>
+    prisma.$transaction(async (tx) => {
+      const movie = await tx.movie.findUnique({ where: { id: input.movieId } });
+      if (!movie) throw notFound("Movie");
+      const hall = await tx.hall.findUnique({ where: { id: input.hallId } });
+      if (!hall) throw notFound("Hall");
+
+      const endsAt = computeEndsAt(input.startsAt, movie.durationMinutes);
+      const clash = await findOverlap(tx, input.hallId, input.startsAt, endsAt);
+      if (clash) throw overlapError(clash);
+
+      return tx.showtime.create({
+        data: { movieId: input.movieId, hallId: input.hallId, startsAt: input.startsAt, endsAt, price: input.price },
+        include: { movie: true, hall: true },
+      });
+    }),
+  );
+}
+
+export async function updateShowtime(id: number, input: { startsAt?: Date; price?: number }) {
+  return withOverlapGuard(() =>
+    prisma.$transaction(async (tx) => {
+      const existing = await tx.showtime.findUnique({ where: { id }, include: { movie: true } });
+      if (!existing) throw notFound("Showtime");
+      if (existing.startsAt.getTime() <= Date.now()) {
+        throw badRequest("Cannot modify a showtime that has already started");
+      }
+
+      const data: Prisma.ShowtimeUpdateInput = {};
+      if (input.price !== undefined) data.price = input.price;
+
+      if (input.startsAt !== undefined) {
+        if (input.startsAt.getTime() <= Date.now()) throw badRequest("Showtime must start in the future");
+        const activeReservations = await tx.reservation.count({ where: { showtimeId: id, status: "ACTIVE" } });
+        if (activeReservations > 0) {
+          throw conflict("Cannot reschedule a showtime that has active reservations; cancel them first");
+        }
+        const endsAt = computeEndsAt(input.startsAt, existing.movie.durationMinutes);
+        const clash = await findOverlap(tx, existing.hallId, input.startsAt, endsAt, id);
+        if (clash) throw overlapError(clash);
+        data.startsAt = input.startsAt;
+        data.endsAt = endsAt;
+      }
+
+      return tx.showtime.update({ where: { id }, data, include: { movie: true, hall: true } });
+    }),
+  );
+}
+
+export async function deleteShowtime(id: number) {
+  const showtime = await prisma.showtime.findUnique({
+    where: { id },
+    include: { _count: { select: { reservations: true } } },
+  });
+  if (!showtime) throw notFound("Showtime");
+  if (showtime._count.reservations > 0) {
+    throw conflict("Showtime has reservations and cannot be deleted (reservation history is kept for reporting)");
+  }
+  await prisma.showtime.delete({ where: { id } });
+}
+
+/** Seat map for a showtime: every seat in the hall, grouped by row and flagged available/taken. */
+export async function getSeatMap(showtimeId: number) {
+  const showtime = await prisma.showtime.findUnique({
+    where: { id: showtimeId },
+    include: { movie: { select: { id: true, title: true } }, hall: { select: { id: true, name: true } } },
+  });
+  if (!showtime) throw notFound("Showtime");
+
+  const [seats, taken] = await Promise.all([
+    prisma.seat.findMany({ where: { hallId: showtime.hallId }, orderBy: [{ row: "asc" }, { number: "asc" }] }),
+    prisma.reservationSeat.findMany({ where: { showtimeId }, select: { seatId: true } }),
+  ]);
+  const takenIds = new Set(taken.map((t) => t.seatId));
+
+  const rows = new Map<string, { id: number; number: number; label: string; available: boolean }[]>();
+  for (const seat of seats) {
+    const list = rows.get(seat.row) ?? [];
+    list.push({
+      id: seat.id,
+      number: seat.number,
+      label: `${seat.row}${seat.number}`,
+      available: !takenIds.has(seat.id),
+    });
+    rows.set(seat.row, list);
+  }
+
+  return {
+    showtime: {
+      id: showtime.id,
+      movie: showtime.movie,
+      hall: showtime.hall,
+      startsAt: showtime.startsAt,
+      endsAt: showtime.endsAt,
+      price: showtime.price,
+      bookable: showtime.startsAt.getTime() > Date.now(),
+    },
+    capacity: seats.length,
+    available: seats.length - takenIds.size,
+    rows: [...rows.entries()].map(([row, rowSeats]) => ({ row, seats: rowSeats })),
+  };
+}
