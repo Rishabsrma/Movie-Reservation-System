@@ -1,0 +1,152 @@
+### Movie Reservation API: example requests
+### Use with the VS Code "REST Client" extension (humao.rest-client): click "Send Request" above each block.
+### Run the login requests first; their tokens are reused by the requests below.
+
+@base = http://localhost:3000/api
+
+### Health
+GET http://localhost:3000/health
+
+### ───────────── Auth ─────────────
+
+### Sign up (always creates a regular USER)
+POST {{base}}/auth/signup
+Content-Type: application/json
+
+{ "email": "jane@example.com", "password": "password123", "name": "Jane" }
+
+### Log in as the demo user
+# @name userLogin
+POST {{base}}/auth/login
+Content-Type: application/json
+
+{ "email": "user@cinema.local", "password": "User@12345" }
+
+### Log in as admin
+# @name adminLogin
+POST {{base}}/auth/login
+Content-Type: application/json
+
+{ "email": "admin@cinema.local", "password": "Admin@12345" }
+
+###
+@userToken = {{userLogin.response.body.token}}
+@adminToken = {{adminLogin.response.body.token}}
+
+### Who am I?
+GET {{base}}/auth/me
+Authorization: Bearer {{userToken}}
+
+### ───────────── Browse ─────────────
+
+### Movies (optionally ?search=orbit&genreId=1)
+GET {{base}}/movies
+
+### Genres
+GET {{base}}/genres
+
+### Movies + showtimes for a date (defaults to today, UTC)
+# @name day
+GET {{base}}/showtimes
+
+###
+@showtimeId = {{day.response.body.movies[0].showtimes[0].id}}
+
+### Seat map for a showtime
+# @name seatMap
+GET {{base}}/showtimes/{{showtimeId}}/seats
+
+### ───────────── Reserve ─────────────
+
+### Reserve two seats (first two in row C)
+# @name reserve
+POST {{base}}/reservations
+Content-Type: application/json
+Authorization: Bearer {{userToken}}
+
+{
+  "showtimeId": {{showtimeId}},
+  "seatIds": [{{seatMap.response.body.rows[2].seats[0].id}}, {{seatMap.response.body.rows[2].seats[1].id}}]
+}
+
+### My upcoming reservations
+GET {{base}}/reservations/me?scope=upcoming
+Authorization: Bearer {{userToken}}
+
+### Cancel the reservation made above
+POST {{base}}/reservations/{{reserve.response.body.id}}/cancel
+Authorization: Bearer {{userToken}}
+
+### ───────────── Admin: catalogue ─────────────
+
+### Create a genre
+POST {{base}}/genres
+Content-Type: application/json
+Authorization: Bearer {{adminToken}}
+
+{ "name": "Documentary" }
+
+### Create a movie
+# @name newMovie
+POST {{base}}/movies
+Content-Type: application/json
+Authorization: Bearer {{adminToken}}
+
+{
+  "title": "Deep Blue Cities",
+  "description": "An underwater journey through sunken settlements.",
+  "posterUrl": "https://placehold.co/400x600?text=Deep+Blue+Cities",
+  "durationMinutes": 92,
+  "genreIds": [1]
+}
+
+### Update a movie
+PATCH {{base}}/movies/{{newMovie.response.body.id}}
+Content-Type: application/json
+Authorization: Bearer {{adminToken}}
+
+{ "description": "Updated description." }
+
+### Create a hall (seats generated: rows A-E x 8)
+POST {{base}}/halls
+Content-Type: application/json
+Authorization: Bearer {{adminToken}}
+
+{ "name": "Hall 3", "rows": 5, "seatsPerRow": 8 }
+
+### Schedule a showtime (409 if it overlaps another in the same hall)
+POST {{base}}/showtimes
+Content-Type: application/json
+Authorization: Bearer {{adminToken}}
+
+{
+  "movieId": {{newMovie.response.body.id}},
+  "hallId": 1,
+  "startsAt": "2030-01-01T09:00:00Z",
+  "price": 11.5
+}
+
+### ───────────── Admin: users & reports ─────────────
+
+### List users
+GET {{base}}/users
+Authorization: Bearer {{adminToken}}
+
+### Promote a user to admin
+PATCH {{base}}/users/2/role
+Content-Type: application/json
+Authorization: Bearer {{adminToken}}
+
+{ "role": "ADMIN" }
+
+### All reservations (filters: status, showtimeId, movieId, userId, from, to)
+GET {{base}}/admin/reservations?status=ACTIVE
+Authorization: Bearer {{adminToken}}
+
+### Per-showtime capacity / occupancy / revenue
+GET {{base}}/admin/reports/showtimes
+Authorization: Bearer {{adminToken}}
+
+### Summary: totals, by movie, by day
+GET {{base}}/admin/reports/summary
+Authorization: Bearer {{adminToken}}
