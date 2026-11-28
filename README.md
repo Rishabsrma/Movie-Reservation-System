@@ -110,7 +110,8 @@ As with seats, the API first runs a readable overlap check (returning the clashi
 
 ### 3. Authentication & authorization
 
-- Passwords are hashed with **bcrypt**. Login returns a **JWT** (`Authorization: Bearer <token>`).
+- Passwords are hashed with **bcrypt** (cost 12) and must be 8+ characters with a letter and a number.
+- Login returns a short-lived **access token** (JWT, 15 min, sent as `Authorization: Bearer <token>`) and a long-lived **refresh token** (7 days). See [Security](#security) for how sessions work.
 - Two roles, `USER` and `ADMIN`. Everyone signs up as `USER`. The initial admin comes from the seed, and only admins can promote others (`PATCH /api/users/:id/role`). An admin can't demote themselves, so there is always at least one admin.
 - The role is re-read from the database on each request, so a promotion or demotion takes effect immediately instead of when the token expires.
 - Users can only see and cancel their own reservations. Other people's reservations return `404`, so users can't discover which ids exist.
@@ -132,6 +133,26 @@ Revenue only counts active reservations, because cancelled ones no longer have `
 
 ---
 
+## Security
+
+| Area | What's in place |
+|---|---|
+| **Sessions** | Access token (JWT) lives 15 minutes. The refresh token is a random 48-byte string; only its SHA-256 hash is stored ([src/services/sessions.ts](src/services/sessions.ts)). |
+| **Refresh token rotation** | Every refresh revokes the used token and issues a new one. If an already-used token shows up again, it was stolen, so the whole session (token family) is revoked. Two simultaneous refreshes with one token: only one wins. |
+| **Refresh token storage** | Browsers get it as an `httpOnly`, `SameSite=Strict`, `Secure` (in production) cookie scoped to `/api/auth`, so JavaScript can't read it and other sites can't send it. Non-browser clients can pass it in the body. |
+| **Logout** | `logout` ends one session, `logout-all` ends all of them; changing the password ends all other sessions. Expired tokens are purged every 6 hours. |
+| **JWT verification** | Algorithm pinned to HS256 (blocks `alg: none` / algorithm confusion), issuer and audience checked. The role is re-read from the DB on each request. |
+| **Brute force** | Failed logins are limited per IP (10 per 15 min), as are signups. Plus a general limit of 300 requests/min per IP on the whole API. Responses include standard `RateLimit` headers. |
+| **User enumeration** | Same error for unknown email and wrong password, and an unknown email still runs a bcrypt comparison so response time doesn't give it away. |
+| **HTTP headers** | `helmet`: `nosniff`, HSTS, `default-src 'none'` CSP, no `X-Powered-By`, etc. |
+| **CORS** | Only origins in `CORS_ORIGINS` may call the API from a browser (wildcard refused in production). |
+| **Input** | Every body/query/param validated with Zod; JSON bodies capped at 100 KB; Prisma parameterises all SQL. |
+| **Errors & logs** | Unexpected errors return a generic 500, with details only in server logs. Logs are structured JSON with a request id (`X-Request-Id`); passwords, tokens and cookies are redacted. |
+| **Config** | The app refuses to start in production with a short or example `JWT_SECRET` or a wildcard CORS origin. |
+| **Dependencies** | `npm audit` clean. A patched `effect` (used by Prisma's CLI) is pinned via `overrides`. |
+
+---
+
 ## API reference
 
 All routes are under `/api`. Errors look like `{ "error": "message", "details": ... }`.
@@ -140,8 +161,12 @@ All routes are under `/api`. Errors look like `{ "error": "message", "details": 
 ### Auth
 | Method | Path | | Body / notes |
 |---|---|---|---|
-| POST | `/auth/signup` | 🔓 | `{ email, password, name }` → `{ user, token }` |
-| POST | `/auth/login` | 🔓 | `{ email, password }` → `{ user, token }` |
+| POST | `/auth/signup` | 🔓 | `{ email, password, name }` → `{ user, accessToken, refreshToken }` (+ cookie) |
+| POST | `/auth/login` | 🔓 | `{ email, password }` → `{ user, accessToken, refreshToken }` (+ cookie) |
+| POST | `/auth/refresh` | 🔓 | refresh token from cookie or `{ refreshToken }` → new token pair |
+| POST | `/auth/logout` | 🔓 | ends the session of the given refresh token |
+| POST | `/auth/logout-all` | 👤 | ends all of your sessions |
+| POST | `/auth/change-password` | 👤 | `{ currentPassword, newPassword }` |
 | GET | `/auth/me` | 👤 | current user |
 
 ### Users
@@ -208,7 +233,7 @@ src/
   app.ts / server.ts     Express app + entry point
   config.ts              validated environment variables
   db.ts                  Prisma client (pg driver adapter)
-  middleware/            auth (JWT + roles), error handling
+  middleware/            auth (JWT + roles), rate limiting, error handling
   routes/                one router per resource
   services/              business logic: reservations, showtimes, reports
   lib/                   auth helpers, validation, errors, seat generation
