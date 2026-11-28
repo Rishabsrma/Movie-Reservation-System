@@ -1,5 +1,5 @@
 import type { NextFunction, Request, Response } from "express";
-import { verifyToken, type TokenPayload } from "../lib/auth.js";
+import { verifyAccessToken, type TokenPayload } from "../lib/auth.js";
 import { forbidden, unauthorized } from "../lib/http-error.js";
 import { prisma } from "../db.js";
 
@@ -23,7 +23,7 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
 
   let payload: TokenPayload;
   try {
-    payload = verifyToken(header.slice("Bearer ".length));
+    payload = verifyAccessToken(header.slice("Bearer ".length));
   } catch {
     throw unauthorized("Invalid or expired token");
   }
