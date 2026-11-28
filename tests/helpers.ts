@@ -1,7 +1,7 @@
 import request from "supertest";
 import { createApp } from "../src/app.js";
 import { prisma } from "../src/db.js";
-import { hashPassword, signToken } from "../src/lib/auth.js";
+import { hashPassword, signAccessToken } from "../src/lib/auth.js";
 
 export const app = createApp();
 export const api = () => request(app);
@@ -19,7 +19,7 @@ export async function makeUser(role: "USER" | "ADMIN" = "USER") {
       passwordHash: await hashPassword("password123"),
     },
   });
-  return { user, auth: `Bearer ${signToken(user)}` };
+  return { user, auth: `Bearer ${signAccessToken(user)}` };
 }
 
 export async function makeHall(rows = 3, seatsPerRow = 4) {
