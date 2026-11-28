@@ -10,15 +10,16 @@ describe("authentication", () => {
   it("signs up a new user as a regular USER and returns a token", async () => {
     const res = await api()
       .post("/api/auth/signup")
-      .send({ email: email.toUpperCase(), password: "supersecret", name: "Alice", role: "ADMIN" })
+      .send({ email: email.toUpperCase(), password: "supersecret1", name: "Alice", role: "ADMIN" })
       .expect(201);
-    expect(res.body.token).toBeTypeOf("string");
+    expect(res.body.accessToken).toBeTypeOf("string");
+    expect(res.body.refreshToken).toBeTypeOf("string");
     expect(res.body.user).toMatchObject({ email, name: "Alice", role: "USER" });
     expect(res.body.user.passwordHash).toBeUndefined();
   });
 
   it("rejects a duplicate email", async () => {
-    await api().post("/api/auth/signup").send({ email, password: "supersecret", name: "Alice" }).expect(409);
+    await api().post("/api/auth/signup").send({ email, password: "supersecret1", name: "Alice" }).expect(409);
   });
 
   it("validates input", async () => {
@@ -27,8 +28,8 @@ describe("authentication", () => {
   });
 
   it("logs in with correct credentials and rejects wrong ones", async () => {
-    const ok = await api().post("/api/auth/login").send({ email, password: "supersecret" }).expect(200);
-    const me = await api().get("/api/auth/me").set("Authorization", `Bearer ${ok.body.token}`).expect(200);
+    const ok = await api().post("/api/auth/login").send({ email, password: "supersecret1" }).expect(200);
+    const me = await api().get("/api/auth/me").set("Authorization", `Bearer ${ok.body.accessToken}`).expect(200);
     expect(me.body.email).toBe(email);
 
     await api().post("/api/auth/login").send({ email, password: "wrong-password" }).expect(401);

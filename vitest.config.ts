@@ -25,6 +25,10 @@ export default defineConfig({
       DATABASE_URL,
       JWT_SECRET: "test-secret-that-is-long-enough",
       SHOWTIME_BUFFER_MINUTES: "15",
+      BCRYPT_ROUNDS: "4", // fast hashing in tests
+      RATE_LIMIT_MAX: "100000", // tests fire many requests from one IP
+      AUTH_RATE_LIMIT_MAX: "100000", // rate limiting has its own test with low limits
+      CORS_ORIGINS: "http://localhost:5173",
     },
     fileParallelism: false,
     testTimeout: 30_000,
