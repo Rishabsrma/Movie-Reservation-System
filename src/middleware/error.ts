@@ -2,12 +2,13 @@ import type { NextFunction, Request, Response } from "express";
 import { ZodError } from "zod";
 import { Prisma } from "../db.js";
 import { HttpError } from "../lib/http-error.js";
+import { logger } from "../lib/logger.js";
 
 export function notFoundHandler(req: Request, res: Response) {
   res.status(404).json({ error: `Route ${req.method} ${req.path} not found` });
 }
 
-export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction) {
+export function errorHandler(err: unknown, req: Request, res: Response, _next: NextFunction) {
   if (err instanceof HttpError) {
     res.status(err.status).json({ error: err.message, ...(err.details ? { details: err.details } : {}) });
     return;
@@ -21,9 +22,10 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
     return;
   }
 
-  // Malformed JSON body (thrown by express.json())
-  if (err instanceof SyntaxError && "body" in err) {
-    res.status(400).json({ error: "Malformed JSON body" });
+  // Errors from body parsing (malformed JSON, body too large, ...) carry their own 4xx status.
+  const { status, type } = err as { status?: unknown; type?: unknown };
+  if (typeof status === "number" && status >= 400 && status < 500 && typeof type === "string") {
+    res.status(status).json({ error: status === 413 ? "Request body too large" : "Malformed request body" });
     return;
   }
 
@@ -41,6 +43,7 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
     }
   }
 
-  console.error(err);
+  // Unexpected: log the details server-side, never leak them to the client.
+  (req.log ?? logger).error({ err }, "Unhandled error");
   res.status(500).json({ error: "Internal server error" });
 }
