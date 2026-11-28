@@ -1,5 +1,14 @@
+import { randomUUID } from "node:crypto";
+import cookieParser from "cookie-parser";
+import cors from "cors";
 import express from "express";
+import helmet from "helmet";
+import { pinoHttp } from "pino-http";
+import { config } from "./config.js";
+import { prisma } from "./db.js";
+import { logger } from "./lib/logger.js";
 import { errorHandler, notFoundHandler } from "./middleware/error.js";
+import { apiLimiter } from "./middleware/rate-limit.js";
 import { adminRouter } from "./routes/admin.js";
 import { authRouter } from "./routes/auth.js";
 import { genresRouter } from "./routes/genres.js";
@@ -11,13 +20,74 @@ import { usersRouter } from "./routes/users.js";
 
 export function createApp() {
   const app = express();
-  app.disable("x-powered-by");
-  app.use(express.json({ limit: "100kb" }));
 
-  app.get("/health", (_req, res) => {
-    res.json({ status: "ok" });
+  // Behind Docker/nginx/a load balancer, read the real client IP from X-Forwarded-For
+  // (needed for rate limiting). Only trust as many hops as there really are proxies.
+  app.set("trust proxy", config.TRUST_PROXY);
+  app.disable("x-powered-by");
+
+  // Structured request logs with a request id (also echoed back as X-Request-Id).
+  app.use(
+    pinoHttp({
+      logger,
+      genReqId: (req, res) => {
+        const incoming = req.headers["x-request-id"];
+        const id = typeof incoming === "string" && /^[\w-]{1,64}$/.test(incoming) ? incoming : randomUUID();
+        res.setHeader("X-Request-Id", id);
+        return id;
+      },
+      autoLogging: { ignore: (req) => req.url === "/health" },
+      // Keep request logs to the essentials (no headers, so no tokens or cookies).
+      serializers: {
+        req: (req: { id: unknown; method: string; url: string; remoteAddress?: string }) => ({
+          id: req.id,
+          method: req.method,
+          url: req.url,
+          ip: req.remoteAddress,
+        }),
+        res: (res: { statusCode: number }) => ({ statusCode: res.statusCode }),
+      },
+      customLogLevel: (_req, res, err) => (err || res.statusCode >= 500 ? "error" : res.statusCode >= 400 ? "warn" : "info"),
+      customSuccessMessage: (req, res) => `${req.method} ${req.url} ${res.statusCode}`,
+      customErrorMessage: (req, res) => `${req.method} ${req.url} ${res.statusCode}`,
+    }),
+  );
+
+  // Security headers (no-sniff, frame-ancestors, HSTS, ...). This is a JSON API, so lock CSP down fully.
+  app.use(
+    helmet({
+      contentSecurityPolicy: { useDefaults: false, directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } },
+      crossOriginResourcePolicy: { policy: "same-site" },
+    }),
+  );
+
+  // Only our own frontend(s) may call the API from a browser. Credentials are allowed so the
+  // httpOnly refresh-token cookie can be sent to /api/auth/refresh.
+  app.use(
+    cors({
+      origin: (origin, cb) => cb(null, !origin || config.CORS_ORIGINS.includes(origin)),
+      credentials: true,
+      methods: ["GET", "POST", "PATCH", "DELETE"],
+      allowedHeaders: ["Content-Type", "Authorization", "X-Request-Id"],
+      exposedHeaders: ["X-Request-Id", "RateLimit", "RateLimit-Policy"],
+      maxAge: 600,
+    }),
+  );
+
+  app.use(express.json({ limit: "100kb" }));
+  app.use(cookieParser());
+
+  /** Liveness + readiness: also checks the database, so Docker/orchestrators restart us if it's unreachable. */
+  app.get("/health", async (_req, res) => {
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+      res.json({ status: "ok", database: "ok" });
+    } catch {
+      res.status(503).json({ status: "error", database: "unreachable" });
+    }
   });
 
+  app.use("/api", apiLimiter);
   app.use("/api/auth", authRouter);
   app.use("/api/users", usersRouter);
   app.use("/api/genres", genresRouter);
