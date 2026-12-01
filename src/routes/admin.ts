@@ -1,32 +1,46 @@
 import { Router } from "express";
 import { z } from "zod";
 import { prisma, Prisma } from "../db.js";
-import { badRequest } from "../lib/http-error.js";
-import { DateString, Pagination, dayRangeUtc, parse } from "../lib/validate.js";
+import { badRequest, notFound } from "../lib/http-error.js";
+import { zonedDayRange } from "../lib/time.js";
+import { DateString, Pagination, parse } from "../lib/validate.js";
 import { requireAdmin, requireAuth } from "../middleware/auth.js";
 import { showtimeReport, summaryReport } from "../services/reports.js";
+import { hallSummary } from "../services/showtimes.js";
 
 /** Admin-only reservation listing and reports. */
 export const adminRouter = Router();
 adminRouter.use(requireAuth, requireAdmin);
 
-/** from/to are inclusive calendar days (UTC). Defaults to the last 30 days through the next 30. */
+/**
+ * from/to are inclusive calendar days. They are read in the cinema's timezone when cinemaId is
+ * given, otherwise in UTC. Defaults to the last 30 days through the next 30.
+ */
 const RangeQuery = z.object({
   from: DateString.optional(),
   to: DateString.optional(),
+  cinemaId: z.coerce.number().int().positive().optional(),
 });
 
-function resolveRange(q: z.infer<typeof RangeQuery>) {
+async function timezoneFor(cinemaId?: number): Promise<string> {
+  if (!cinemaId) return "UTC";
+  const cinema = await prisma.cinema.findUnique({ where: { id: cinemaId }, select: { timezone: true } });
+  if (!cinema) throw notFound("Cinema");
+  return cinema.timezone;
+}
+
+async function resolveRange(q: z.infer<typeof RangeQuery>) {
   const DAY = 24 * 60 * 60 * 1000;
   const now = Date.now();
-  const from = q.from ? dayRangeUtc(q.from).start : new Date(now - 30 * DAY);
-  const to = q.to ? dayRangeUtc(q.to).end : new Date(now + 30 * DAY);
+  const tz = await timezoneFor(q.cinemaId);
+  const from = q.from ? zonedDayRange(q.from, tz).start : new Date(now - 30 * DAY);
+  const to = q.to ? zonedDayRange(q.to, tz).end : new Date(now + 30 * DAY);
   if (from >= to) throw badRequest("'from' must be before 'to'");
   return { from, to };
 }
 
 /**
- * GET /api/admin/reservations?status=&showtimeId=&movieId=&userId=&from=&to=&page=&pageSize=
+ * GET /api/admin/reservations?status=&showtimeId=&movieId=&cinemaId=&userId=&from=&to=&page=&pageSize=
  * All reservations, filterable, newest first. from/to filter by showtime date.
  */
 adminRouter.get("/reservations", async (req, res) => {
@@ -40,15 +54,20 @@ adminRouter.get("/reservations", async (req, res) => {
     req.query,
   );
 
+  const tz = await timezoneFor(q.cinemaId);
   const startsAt: Prisma.DateTimeFilter = {};
-  if (q.from) startsAt.gte = dayRangeUtc(q.from).start;
-  if (q.to) startsAt.lt = dayRangeUtc(q.to).end;
+  if (q.from) startsAt.gte = zonedDayRange(q.from, tz).start;
+  if (q.to) startsAt.lt = zonedDayRange(q.to, tz).end;
 
   const where: Prisma.ReservationWhereInput = {
     status: q.status,
     showtimeId: q.showtimeId,
     userId: q.userId,
-    showtime: { movieId: q.movieId, startsAt: q.from || q.to ? startsAt : undefined },
+    showtime: {
+      movieId: q.movieId,
+      hall: q.cinemaId ? { cinemaId: q.cinemaId } : undefined,
+      startsAt: q.from || q.to ? startsAt : undefined,
+    },
   };
 
   const [items, total] = await Promise.all([
@@ -64,7 +83,7 @@ adminRouter.get("/reservations", async (req, res) => {
             id: true,
             startsAt: true,
             movie: { select: { id: true, title: true } },
-            hall: { select: { id: true, name: true } },
+            hall: hallSummary,
           },
         },
       },
@@ -75,15 +94,15 @@ adminRouter.get("/reservations", async (req, res) => {
   res.json({ items, total, page: q.page, pageSize: q.pageSize });
 });
 
-/** GET /api/admin/reports/showtimes?from=&to=&movieId=: capacity, tickets sold, occupancy, revenue per showtime */
+/** GET /api/admin/reports/showtimes?from=&to=&movieId=&cinemaId=: capacity, tickets sold, occupancy, revenue per showtime */
 adminRouter.get("/reports/showtimes", async (req, res) => {
   const q = parse(RangeQuery.extend({ movieId: z.coerce.number().int().positive().optional() }), req.query);
-  const range = resolveRange(q);
-  res.json({ range, showtimes: await showtimeReport(range, q.movieId) });
+  const range = await resolveRange(q);
+  res.json({ range, showtimes: await showtimeReport(range, { movieId: q.movieId, cinemaId: q.cinemaId }) });
 });
 
-/** GET /api/admin/reports/summary?from=&to=: totals plus breakdowns by movie and by day */
+/** GET /api/admin/reports/summary?from=&to=&cinemaId=: totals plus breakdowns by movie, cinema and day */
 adminRouter.get("/reports/summary", async (req, res) => {
-  const range = resolveRange(parse(RangeQuery, req.query));
-  res.json(await summaryReport(range));
+  const q = parse(RangeQuery, req.query);
+  res.json(await summaryReport(await resolveRange(q), { cinemaId: q.cinemaId }));
 });

@@ -1,14 +1,22 @@
 import { Router } from "express";
 import { z } from "zod";
 import { prisma, Prisma } from "../db.js";
+import { cache, markCache } from "../lib/cache.js";
 import { notFound } from "../lib/http-error.js";
-import { DateString, IdParam, dayRangeUtc, parse } from "../lib/validate.js";
+import { zonedDate, zonedDayRange } from "../lib/time.js";
+import { DateString, IdParam, parse } from "../lib/validate.js";
 import { requireAdmin, requireAuth } from "../middleware/auth.js";
-import { createShowtime, deleteShowtime, getSeatMap, updateShowtime } from "../services/showtimes.js";
+import {
+  createShowtime,
+  deleteShowtime,
+  getSeatMap,
+  getShowtimeDetails,
+  hallSummary,
+  takenSeatCounts,
+  updateShowtime,
+} from "../services/showtimes.js";
 
 export const showtimesRouter = Router();
-
-const today = () => new Date().toISOString().slice(0, 10);
 
 const ShowtimeBody = z.object({
   movieId: z.number().int().positive(),
@@ -18,75 +26,104 @@ const ShowtimeBody = z.object({
 });
 const ShowtimeUpdateBody = ShowtimeBody.pick({ startsAt: true, price: true }).partial();
 
+/** One day's schedule for some cinemas. Cached; seat availability is added live per request. */
+async function loadSchedule(windows: Prisma.ShowtimeWhereInput[], movieId?: number, genreId?: number) {
+  const rows = await prisma.showtime.findMany({
+    where: {
+      OR: windows,
+      movieId,
+      movie: genreId ? { genres: { some: { genreId } } } : undefined,
+    },
+    orderBy: { startsAt: "asc" },
+    include: {
+      movie: { include: { genres: { select: { genre: true } } } },
+      hall: { select: { ...hallSummary.select, _count: { select: { seats: true } } } },
+    },
+  });
+  return rows.map(({ movie: { genres, ...movie }, hall: { _count, cinema, ...hall }, ...s }) => ({
+    id: s.id,
+    startsAt: s.startsAt,
+    endsAt: s.endsAt,
+    price: s.price,
+    movie: { ...movie, genres: genres.map((g) => g.genre) },
+    cinema,
+    hall,
+    capacity: _count.seats,
+  }));
+}
+
 /**
- * GET /api/showtimes?date=YYYY-MM-DD&movieId=&genreId=  (public)
- * Movies showing on a given (UTC) day, each with its showtimes and live seat availability.
+ * GET /api/showtimes?date=YYYY-MM-DD&cinemaId=&city=&movieId=&genreId=  (public)
+ * Movies showing on a given day, each with its showtimes and live seat availability.
+ * The date is a *local* calendar day at each cinema (its timezone), and defaults to today there.
  * Past showtimes of today are hidden unless includePast=true.
  */
 showtimesRouter.get("/", async (req, res) => {
   const q = parse(
     z.object({
-      date: DateString.default(today),
+      date: DateString.optional(),
+      cinemaId: z.coerce.number().int().positive().optional(),
+      city: z.string().trim().min(1).max(100).optional(),
       movieId: z.coerce.number().int().positive().optional(),
       genreId: z.coerce.number().int().positive().optional(),
       includePast: z.stringbool().default(false),
     }),
     req.query,
   );
-  const { start, end } = dayRangeUtc(q.date);
+  const city = q.city?.toLowerCase();
+
+  const { value: cinemas } = await cache.wrap(["venues"], `cinema-zones:${q.cinemaId ?? "*"}:${city ?? "*"}`, () =>
+    prisma.cinema.findMany({
+      where: { id: q.cinemaId, city: city ? { equals: city, mode: "insensitive" } : undefined },
+      select: { id: true, timezone: true },
+      orderBy: { id: "asc" },
+    }),
+  );
+  if (q.cinemaId && cinemas.length === 0) throw notFound("Cinema");
+
+  // Cinemas in the same timezone share the same UTC window for "that day".
   const now = new Date();
-
-  const where: Prisma.ShowtimeWhereInput = {
-    startsAt: { gte: q.includePast || start > now ? start : now, lt: end },
-    movieId: q.movieId,
-    movie: q.genreId ? { genres: { some: { genreId: q.genreId } } } : undefined,
-  };
-
-  const showtimes = await prisma.showtime.findMany({
-    where,
-    orderBy: { startsAt: "asc" },
-    include: {
-      movie: { include: { genres: { select: { genre: true } } } },
-      hall: { select: { id: true, name: true, _count: { select: { seats: true } } } },
-      _count: { select: { reservationSeats: true } },
-    },
+  const byTimezone = new Map<string, number[]>();
+  for (const c of cinemas) byTimezone.set(c.timezone, [...(byTimezone.get(c.timezone) ?? []), c.id]);
+  const zones = [...byTimezone].map(([timezone, cinemaIds]) => ({ timezone, cinemaIds, day: q.date ?? zonedDate(now, timezone) }));
+  const windows: Prisma.ShowtimeWhereInput[] = zones.map(({ timezone, cinemaIds, day }) => {
+    const { start, end } = zonedDayRange(day, timezone);
+    return { hall: { cinemaId: { in: cinemaIds } }, startsAt: { gte: start, lt: end } };
   });
+
+  // The whole day is cached; showtimes that have already started are filtered out per request.
+  const schedule = windows.length
+    ? await cache.wrap(["catalog", "venues", "schedule"], `day:${JSON.stringify([zones, q.movieId, q.genreId])}`, () =>
+        loadSchedule(windows, q.movieId, q.genreId),
+      )
+    : { value: [], hit: false };
+  const showtimes = markCache(res, schedule).filter((s) => q.includePast || new Date(s.startsAt) >= now);
+
+  // Availability is always live: one grouped count query, never cached.
+  const taken = await takenSeatCounts(showtimes.map((s) => s.id));
 
   // Group showtimes under their movie.
   const byMovie = new Map<number, { movie: object; showtimes: object[] }>();
-  for (const s of showtimes) {
-    const { genres, ...movie } = s.movie;
-    const entry = byMovie.get(movie.id) ?? {
-      movie: { ...movie, genres: genres.map((g) => g.genre) },
-      showtimes: [],
-    };
-    entry.showtimes.push({
-      id: s.id,
-      startsAt: s.startsAt,
-      endsAt: s.endsAt,
-      price: s.price,
-      hall: { id: s.hall.id, name: s.hall.name },
-      capacity: s.hall._count.seats,
-      seatsAvailable: s.hall._count.seats - s._count.reservationSeats,
-    });
+  for (const { movie, capacity, ...s } of showtimes) {
+    const entry = byMovie.get(movie.id) ?? { movie, showtimes: [] };
+    entry.showtimes.push({ ...s, capacity, seatsAvailable: capacity - (taken.get(s.id) ?? 0) });
     byMovie.set(movie.id, entry);
   }
 
-  res.json({ date: q.date, movies: [...byMovie.values()] });
+  // When no date was given and the cinemas are in different timezones, "today" differs per cinema.
+  const days = new Set(zones.map((z) => z.day));
+  res.json({ date: days.size === 1 ? [...days][0] : (q.date ?? null), movies: [...byMovie.values()] });
 });
 
 /** GET /api/showtimes/:id (public) */
 showtimesRouter.get("/:id", async (req, res) => {
   const { id } = parse(IdParam, req.params);
-  const showtime = await prisma.showtime.findUnique({
-    where: { id },
-    include: { movie: true, hall: { select: { id: true, name: true } } },
-  });
+  const showtime = markCache(res, await getShowtimeDetails(id));
   if (!showtime) throw notFound("Showtime");
   res.json(showtime);
 });
 
-/** GET /api/showtimes/:id/seats (public): seat map with availability */
+/** GET /api/showtimes/:id/seats (public): seat map with live availability */
 showtimesRouter.get("/:id/seats", async (req, res) => {
   const { id } = parse(IdParam, req.params);
   res.json(await getSeatMap(id));

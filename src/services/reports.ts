@@ -7,6 +7,7 @@ import { prisma, Prisma } from "../db.js";
  * Revenue / tickets come from reservation_seats: it only holds seats of ACTIVE reservations
  * (rows are deleted on cancellation) and stores the price paid per seat.
  * Capacity = number of seats in the showtime's hall.
+ * Every report can be narrowed to one cinema; days are counted in each cinema's local timezone.
  */
 
 export interface DateRange {
@@ -14,10 +15,19 @@ export interface DateRange {
   to: Date;
 }
 
+export interface ReportFilter {
+  movieId?: number;
+  cinemaId?: number;
+}
+
+const cinemaFilter = (cinemaId?: number) => (cinemaId ? Prisma.sql`AND h.cinema_id = ${cinemaId}` : Prisma.empty);
+
 export interface ShowtimeReportRow {
   showtimeId: number;
   movieId: number;
   movie: string;
+  cinemaId: number;
+  cinema: string;
   hall: string;
   startsAt: Date;
   price: Prisma.Decimal;
@@ -29,13 +39,15 @@ export interface ShowtimeReportRow {
 }
 
 /** Per-showtime capacity, tickets sold, occupancy and revenue. */
-export function showtimeReport({ from, to }: DateRange, movieId?: number) {
+export function showtimeReport({ from, to }: DateRange, { movieId, cinemaId }: ReportFilter = {}) {
   const movieFilter = movieId ? Prisma.sql`AND s.movie_id = ${movieId}` : Prisma.empty;
   return prisma.$queryRaw<ShowtimeReportRow[]>`
     SELECT
       s.id                                   AS "showtimeId",
       m.id                                   AS "movieId",
       m.title                                AS "movie",
+      c.id                                   AS "cinemaId",
+      c.name                                 AS "cinema",
       h.name                                 AS "hall",
       s.starts_at                            AS "startsAt",
       s.price                                AS "price",
@@ -47,6 +59,7 @@ export function showtimeReport({ from, to }: DateRange, movieId?: number) {
     FROM showtimes s
     JOIN movies m ON m.id = s.movie_id
     JOIN halls  h ON h.id = s.hall_id
+    JOIN cinemas c ON c.id = h.cinema_id
     CROSS JOIN LATERAL (
       SELECT COUNT(*) AS capacity FROM seats WHERE seats.hall_id = s.hall_id
     ) cap
@@ -57,7 +70,8 @@ export function showtimeReport({ from, to }: DateRange, movieId?: number) {
     ) sold ON TRUE
     WHERE s.starts_at >= ${from} AND s.starts_at < ${to}
     ${movieFilter}
-    ORDER BY s.starts_at, h.name
+    ${cinemaFilter(cinemaId)}
+    ORDER BY s.starts_at, c.name, h.name
   `;
 }
 
@@ -84,6 +98,17 @@ interface MovieRow {
   revenue: Prisma.Decimal;
 }
 
+interface CinemaRow {
+  cinemaId: number;
+  cinema: string;
+  city: string;
+  showtimes: number;
+  capacity: number;
+  ticketsSold: number;
+  occupancyPct: Prisma.Decimal | null;
+  revenue: Prisma.Decimal;
+}
+
 interface DayRow {
   day: string;
   showtimes: number;
@@ -91,23 +116,26 @@ interface DayRow {
   revenue: Prisma.Decimal;
 }
 
-/** Overall totals plus breakdowns by movie and by day, for showtimes starting in the range. */
-export async function summaryReport({ from, to }: DateRange) {
+/** Overall totals plus breakdowns by movie, by cinema and by day, for showtimes starting in the range. */
+export async function summaryReport({ from, to }: DateRange, { cinemaId }: Pick<ReportFilter, "cinemaId"> = {}) {
   // One CTE reused by every breakdown: capacity + sales per showtime in the range.
   const perShowtime = Prisma.sql`
     WITH per_showtime AS (
       SELECT
-        s.id, s.movie_id, s.starts_at,
+        s.id, s.movie_id, s.starts_at, h.cinema_id, c.timezone,
         (SELECT COUNT(*) FROM seats WHERE seats.hall_id = s.hall_id) AS capacity,
         COUNT(rs.id)                AS tickets,
         COALESCE(SUM(rs.price), 0)  AS revenue
       FROM showtimes s
+      JOIN halls h ON h.id = s.hall_id
+      JOIN cinemas c ON c.id = h.cinema_id
       LEFT JOIN reservation_seats rs ON rs.showtime_id = s.id
       WHERE s.starts_at >= ${from} AND s.starts_at < ${to}
-      GROUP BY s.id
+      ${cinemaFilter(cinemaId)}
+      GROUP BY s.id, h.cinema_id, c.timezone
     )`;
 
-  const [totals, counts, byMovie, byDay] = await Promise.all([
+  const [totals, counts, byMovie, byCinema, byDay] = await Promise.all([
     prisma.$queryRaw<TotalsRow[]>`
       ${perShowtime}
       SELECT
@@ -124,7 +152,9 @@ export async function summaryReport({ from, to }: DateRange) {
         COUNT(*) FILTER (WHERE r.status = 'CANCELLED')::int AS "cancelledReservations"
       FROM reservations r
       JOIN showtimes s ON s.id = r.showtime_id
-      WHERE s.starts_at >= ${from} AND s.starts_at < ${to}`,
+      JOIN halls h ON h.id = s.hall_id
+      WHERE s.starts_at >= ${from} AND s.starts_at < ${to}
+      ${cinemaFilter(cinemaId)}`,
 
     prisma.$queryRaw<MovieRow[]>`
       ${perShowtime}
@@ -141,10 +171,27 @@ export async function summaryReport({ from, to }: DateRange) {
       GROUP BY m.id, m.title
       ORDER BY SUM(ps.revenue) DESC, m.title`,
 
+    prisma.$queryRaw<CinemaRow[]>`
+      ${perShowtime}
+      SELECT
+        c.id                         AS "cinemaId",
+        c.name                       AS "cinema",
+        c.city                       AS "city",
+        COUNT(*)::int                AS "showtimes",
+        SUM(ps.capacity)::int        AS "capacity",
+        SUM(ps.tickets)::int         AS "ticketsSold",
+        ROUND(100.0 * SUM(ps.tickets) / NULLIF(SUM(ps.capacity), 0), 1) AS "occupancyPct",
+        SUM(ps.revenue)::numeric(12,2) AS "revenue"
+      FROM per_showtime ps
+      JOIN cinemas c ON c.id = ps.cinema_id
+      GROUP BY c.id, c.name, c.city
+      ORDER BY SUM(ps.revenue) DESC, c.name`,
+
     prisma.$queryRaw<DayRow[]>`
       ${perShowtime}
       SELECT
-        to_char(date_trunc('day', starts_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS "day",
+        -- local calendar day at the cinema where the showtime runs
+        to_char(starts_at AT TIME ZONE timezone, 'YYYY-MM-DD') AS "day",
         COUNT(*)::int                  AS "showtimes",
         SUM(tickets)::int              AS "ticketsSold",
         SUM(revenue)::numeric(12,2)    AS "revenue"
@@ -157,6 +204,7 @@ export async function summaryReport({ from, to }: DateRange) {
     range: { from, to },
     totals: { ...totals[0], ...counts[0] },
     byMovie,
+    byCinema,
     byDay,
   };
 }

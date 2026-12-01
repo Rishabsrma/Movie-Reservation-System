@@ -84,12 +84,30 @@ model MovieGenre {
   @@map("movie_genres")
 }
 
+/// A cinema (venue) in a city. `timezone` is an IANA name (e.g. "Europe/London"): times are stored
+/// in UTC, and the cinema's timezone decides which local calendar day a showtime belongs to.
+model Cinema {
+  id        Int      @id @default(autoincrement())
+  name      String   @unique
+  city      String
+  address   String
+  timezone  String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  halls     Hall[]
+
+  @@index([city])
+  @@map("cinemas")
+}
+
 model Hall {
   id        Int        @id @default(autoincrement())
-  name      String     @unique
+  cinemaId  Int        @map("cinema_id")
+  name      String
+  cinema    Cinema     @relation(fields: [cinemaId], references: [id], onDelete: Restrict)
   seats     Seat[]
   showtimes Showtime[]
 
+  @@unique([cinemaId, name])
   @@map("halls")
 }
 

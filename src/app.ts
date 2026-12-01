@@ -4,13 +4,15 @@ import cors from "cors";
 import express from "express";
 import helmet from "helmet";
 import { pinoHttp } from "pino-http";
-import { config } from "./config.js";
+import { cacheDriver, config } from "./config.js";
 import { prisma } from "./db.js";
 import { logger } from "./lib/logger.js";
+import { redisStatus } from "./lib/redis.js";
 import { errorHandler, notFoundHandler } from "./middleware/error.js";
 import { apiLimiter } from "./middleware/rate-limit.js";
 import { adminRouter } from "./routes/admin.js";
 import { authRouter } from "./routes/auth.js";
+import { cinemasRouter } from "./routes/cinemas.js";
 import { genresRouter } from "./routes/genres.js";
 import { hallsRouter } from "./routes/halls.js";
 import { moviesRouter } from "./routes/movies.js";
@@ -77,14 +79,24 @@ export function createApp() {
   app.use(express.json({ limit: "100kb" }));
   app.use(cookieParser());
 
-  /** Liveness + readiness: also checks the database, so Docker/orchestrators restart us if it's unreachable. */
+  /**
+   * Liveness + readiness. The database is required (503 if it's down, so Docker/orchestrators
+   * restart us); Redis is optional, so it's reported but never fails the check.
+   */
   app.get("/health", async (_req, res) => {
-    try {
-      await prisma.$queryRaw`SELECT 1`;
-      res.json({ status: "ok", database: "ok" });
-    } catch {
-      res.status(503).json({ status: "error", database: "unreachable" });
-    }
+    const [database, redis] = await Promise.all([
+      prisma.$queryRaw`SELECT 1`.then(
+        () => "ok" as const,
+        () => "unreachable" as const,
+      ),
+      redisStatus(),
+    ]);
+    res.status(database === "ok" ? 200 : 503).json({
+      status: database === "ok" ? "ok" : "error",
+      database,
+      redis,
+      cache: cacheDriver,
+    });
   });
 
   app.use("/api", apiLimiter);
@@ -92,6 +104,7 @@ export function createApp() {
   app.use("/api/users", usersRouter);
   app.use("/api/genres", genresRouter);
   app.use("/api/movies", moviesRouter);
+  app.use("/api/cinemas", cinemasRouter);
   app.use("/api/halls", hallsRouter);
   app.use("/api/showtimes", showtimesRouter);
   app.use("/api/reservations", reservationsRouter);
