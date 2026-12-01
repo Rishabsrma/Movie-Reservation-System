@@ -1,6 +1,7 @@
 import { prisma, Prisma } from "../db.js";
 import { badRequest, conflict, notFound } from "../lib/http-error.js";
 import { isUniqueViolation } from "../lib/db-errors.js";
+import { hallSummary } from "./showtimes.js";
 
 export const MAX_SEATS_PER_RESERVATION = 10;
 
@@ -14,7 +15,7 @@ const reservationInclude = {
       endsAt: true,
       price: true,
       movie: { select: { id: true, title: true, posterUrl: true } },
-      hall: { select: { id: true, name: true } },
+      hall: hallSummary,
     },
   },
   seats: { select: { seat: { select: { id: true, row: true, number: true } } } },

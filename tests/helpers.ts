@@ -22,12 +22,25 @@ export async function makeUser(role: "USER" | "ADMIN" = "USER") {
   return { user, auth: `Bearer ${signAccessToken(user)}` };
 }
 
-export async function makeHall(rows = 3, seatsPerRow = 4) {
+/** Creates a cinema through the API (UTC unless another IANA timezone is given). */
+export async function makeCinema(opts: { timezone?: string; city?: string } = {}) {
   const admin = await makeUser("ADMIN");
+  const res = await api()
+    .post("/api/cinemas")
+    .set("Authorization", admin.auth)
+    .send({ name: unique("Cinema"), city: opts.city ?? "Testville", address: "1 Test Road", timezone: opts.timezone ?? "UTC" })
+    .expect(201);
+  return res.body as { id: number; name: string; city: string; timezone: string };
+}
+
+/** Creates a hall (and its seats) through the API, in a new cinema unless cinemaId is given. */
+export async function makeHall(rows = 3, seatsPerRow = 4, cinemaId?: number) {
+  const admin = await makeUser("ADMIN");
+  cinemaId ??= (await makeCinema()).id;
   const res = await api()
     .post("/api/halls")
     .set("Authorization", admin.auth)
-    .send({ name: unique("Hall"), rows, seatsPerRow })
+    .send({ cinemaId, name: unique("Hall"), rows, seatsPerRow })
     .expect(201);
   const seats = await prisma.seat.findMany({ where: { hallId: res.body.id }, orderBy: [{ row: "asc" }, { number: "asc" }] });
   return { hall: res.body as { id: number; name: string }, seats };
