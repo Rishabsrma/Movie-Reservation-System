@@ -29,6 +29,8 @@ export default defineConfig({
       RATE_LIMIT_MAX: "100000", // tests fire many requests from one IP
       AUTH_RATE_LIMIT_MAX: "100000", // rate limiting has its own test with low limits
       CORS_ORIGINS: "http://localhost:5173",
+      REDIS_URL: "", // tests never need a real Redis
+      CACHE_DRIVER: "none", // most tests write straight to the DB; caching has its own tests
     },
     fileParallelism: false,
     testTimeout: 30_000,

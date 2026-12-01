@@ -22,6 +22,16 @@ const EnvSchema = z
 
     DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
 
+    // Redis (optional): shared cache + rate-limit counters across instances
+    REDIS_URL: z
+      .string()
+      .optional()
+      .transform((s) => s?.trim() || undefined)
+      .pipe(z.url({ protocol: /^rediss?$/, error: "REDIS_URL must look like redis://host:6379" }).optional()),
+    /** redis (needs REDIS_URL) | memory (per process) | none. Defaults to redis when REDIS_URL is set, else memory. */
+    CACHE_DRIVER: z.enum(["redis", "memory", "none"]).optional(),
+    CACHE_TTL_SECONDS: z.coerce.number().int().min(1).max(86_400).default(60),
+
     // Auth
     JWT_SECRET: z.string().min(16, "JWT_SECRET must be at least 16 characters"),
     JWT_EXPIRES_IN: z.string().default("15m"),
@@ -45,6 +55,9 @@ const EnvSchema = z
     SHOWTIME_BUFFER_MINUTES: z.coerce.number().int().min(0).default(15),
   })
   .superRefine((env, ctx) => {
+    if (env.CACHE_DRIVER === "redis" && !env.REDIS_URL) {
+      ctx.addIssue({ code: "custom", path: ["CACHE_DRIVER"], message: "CACHE_DRIVER=redis needs REDIS_URL" });
+    }
     if (env.NODE_ENV !== "production") return;
     // Refuse to boot in production with weak or example settings.
     if (env.JWT_SECRET.length < 32 || env.JWT_SECRET === EXAMPLE_SECRET) {
@@ -68,3 +81,4 @@ if (!parsed.success) {
 
 export const config = parsed.data;
 export const isProduction = config.NODE_ENV === "production";
+export const cacheDriver = config.CACHE_DRIVER ?? (config.REDIS_URL ? "redis" : "memory");
