@@ -1,13 +1,14 @@
 import { createApp } from "./app.js";
-import { config } from "./config.js";
+import { cacheDriver, config } from "./config.js";
 import { prisma } from "./db.js";
 import { logger } from "./lib/logger.js";
+import { closeRedis } from "./lib/redis.js";
 import { purgeExpiredTokens } from "./services/sessions.js";
 
 const app = createApp();
 
 const server = app.listen(config.PORT, () => {
-  logger.info(`Movie Reservation API listening on http://localhost:${config.PORT} (${config.NODE_ENV})`);
+  logger.info(`Movie Reservation API listening on http://localhost:${config.PORT} (${config.NODE_ENV}, cache: ${cacheDriver})`);
 });
 
 // Slow clients can't hold connections open forever.
@@ -30,11 +31,11 @@ async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info(`${signal} received, shutting down...`);
-  // Stop accepting new connections, let in-flight requests finish, then close the DB pool.
+  // Stop accepting new connections, let in-flight requests finish, then close the DB pool and Redis.
   const forceExit = setTimeout(() => process.exit(1), 10_000);
   forceExit.unref();
   server.close(async () => {
-    await prisma.$disconnect();
+    await Promise.all([prisma.$disconnect(), closeRedis()]);
     process.exit(0);
   });
 }

@@ -39,3 +39,28 @@ describe("rate limiting", () => {
     expect(statuses.at(-1)).toBe(429);
   });
 });
+
+describe("shared (Redis) rate-limit store with fallback", () => {
+  it("uses the shared store while it works and local memory when it fails", async () => {
+    const { MemoryStore } = await import("express-rate-limit");
+    const { StoreWithFallback } = await import("../src/middleware/rate-limit.js");
+
+    const shared = new MemoryStore(); // stands in for Redis
+    let sharedIsDown = false;
+    const flaky = {
+      init: (o: import("express-rate-limit").Options) => shared.init(o),
+      increment: (k: string) => (sharedIsDown ? Promise.reject(new Error("ECONNREFUSED")) : shared.increment(k)),
+      decrement: (k: string) => shared.decrement(k),
+      resetKey: (k: string) => shared.resetKey(k),
+    };
+    const store = new StoreWithFallback(flaky);
+    store.init({ windowMs: 60_000 } as import("express-rate-limit").Options);
+
+    expect((await store.increment("ip")).totalHits).toBe(1);
+    expect((await store.increment("ip")).totalHits).toBe(2); // counted in the shared store
+    sharedIsDown = true;
+    expect((await store.increment("ip")).totalHits).toBe(1); // counting continues locally
+    expect((await store.increment("ip")).totalHits).toBe(2);
+    shared.shutdown();
+  });
+});
