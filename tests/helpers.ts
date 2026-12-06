@@ -66,3 +66,10 @@ export async function makeShowtime(opts: { hallId: number; movieId: number; star
 }
 
 export const hoursFromNow = (h: number) => new Date(Date.now() + h * 3_600_000);
+
+/** Books seats the way a customer does: hold them, then confirm (check out). Returns the confirmed booking. */
+export async function book(auth: string, showtimeId: number, seatIds: number[]) {
+  const hold = await api().post("/api/reservations").set("Authorization", auth).send({ showtimeId, seatIds }).expect(201);
+  const confirmed = await api().post(`/api/reservations/${hold.body.id}/confirm`).set("Authorization", auth).expect(200);
+  return confirmed;
+}

@@ -1,6 +1,7 @@
 import { prisma, Prisma } from "../db.js";
 import { config } from "../config.js";
 import { cache } from "../lib/cache.js";
+import { blockingReservation } from "./availability.js";
 import { badRequest, conflict, notFound } from "../lib/http-error.js";
 import { isConstraintViolation } from "../lib/db-errors.js";
 import { SEAT_TYPES, defaultShowtimePrice, seatPrice, surchargeMap } from "../lib/pricing.js";
@@ -161,12 +162,21 @@ function getHallLayout(hallId: number) {
   });
 }
 
-/** Number of booked seats per showtime. Always read live from the database. */
+/** Ids of the seats of a showtime that are booked or on hold. Always read live from the database. */
+export async function takenSeatIds(showtimeId: number): Promise<number[]> {
+  const rows = await prisma.reservationSeat.findMany({
+    where: { showtimeId, reservation: blockingReservation() },
+    select: { seatId: true },
+  });
+  return rows.map((r) => r.seatId);
+}
+
+/** Number of booked or held seats per showtime. Always read live from the database. */
 export async function takenSeatCounts(showtimeIds: number[]): Promise<Map<number, number>> {
   if (showtimeIds.length === 0) return new Map();
   const groups = await prisma.reservationSeat.groupBy({
     by: ["showtimeId"],
-    where: { showtimeId: { in: showtimeIds } },
+    where: { showtimeId: { in: showtimeIds }, reservation: blockingReservation() },
     _count: { _all: true },
   });
   return new Map(groups.map((g) => [g.showtimeId, g._count._all]));
@@ -180,11 +190,8 @@ export async function getSeatMap(showtimeId: number) {
   const { value: showtime } = await getShowtimeDetails(showtimeId);
   if (!showtime) throw notFound("Showtime");
 
-  const [{ value: layout }, taken] = await Promise.all([
-    getHallLayout(showtime.hallId),
-    prisma.reservationSeat.findMany({ where: { showtimeId }, select: { seatId: true } }),
-  ]);
-  const takenIds = new Set(taken.map((t) => t.seatId));
+  const [{ value: layout }, taken] = await Promise.all([getHallLayout(showtime.hallId), takenSeatIds(showtimeId)]);
+  const takenIds = new Set(taken);
   const priceOf = (type: SeatType) => seatPrice(showtime.price, layout.surcharges[type]);
   const typesInHall = [...new Set(layout.rows.flatMap((r) => r.seats.map((s) => s.type)))];
 

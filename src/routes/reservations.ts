@@ -5,7 +5,8 @@ import { currentUserId, requireAuth } from "../middleware/auth.js";
 import {
   MAX_SEATS_PER_RESERVATION,
   cancelReservation,
-  createReservation,
+  confirmReservation,
+  createHold,
   getReservation,
   listUserReservations,
 } from "../services/reservations.js";
@@ -18,11 +19,20 @@ const ReservationBody = z.object({
   seatIds: z.array(z.number().int().positive()).min(1).max(MAX_SEATS_PER_RESERVATION),
 });
 
-/** POST /api/reservations { showtimeId, seatIds: [..] } */
+/**
+ * POST /api/reservations { showtimeId, seatIds: [..] }
+ * Holds the seats (status PENDING) until expiresAt. Confirm them with POST /:id/confirm.
+ */
 reservationsRouter.post("/", async (req, res) => {
   const body = parse(ReservationBody, req.body);
-  const reservation = await createReservation(currentUserId(req), body.showtimeId, body.seatIds);
-  res.status(201).json(reservation);
+  const hold = await createHold(currentUserId(req), body.showtimeId, body.seatIds);
+  res.status(201).json(hold);
+});
+
+/** POST /api/reservations/:id/confirm (the holder only): checkout, turns the hold into a booking */
+reservationsRouter.post("/:id/confirm", async (req, res) => {
+  const { id } = parse(IdParam, req.params);
+  res.json(await confirmReservation(id, req.user!));
 });
 
 /** GET /api/reservations/me?scope=upcoming|past|all: the logged-in user's reservations */
@@ -37,7 +47,7 @@ reservationsRouter.get("/:id", async (req, res) => {
   res.json(await getReservation(id, req.user!));
 });
 
-/** POST /api/reservations/:id/cancel (owner or admin; upcoming showtimes only) */
+/** POST /api/reservations/:id/cancel (owner or admin; upcoming showtimes only). Also releases a hold. */
 reservationsRouter.post("/:id/cancel", async (req, res) => {
   const { id } = parse(IdParam, req.params);
   res.json(await cancelReservation(id, req.user!));
