@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { prisma } from "../src/db.js";
-import { api, hoursFromNow, makeCinema, makeHall, makeMovie, makeShowtime, makeUser } from "./helpers.js";
+import { api, book, hoursFromNow, makeCinema, makeHall, makeMovie, makeShowtime, makeUser } from "./helpers.js";
 
 afterAll(() => prisma.$disconnect());
 
@@ -137,7 +137,7 @@ describe("reports per cinema", () => {
     const movie = await makeMovie();
     // 20:00 UTC on 20 May = 05:00 on 21 May in Tokyo.
     const showtime = await makeShowtime({ hallId: hall.id, movieId: movie.id, startsAt: new Date("2030-05-20T20:00:00Z"), price: 10 });
-    await api().post("/api/reservations").set("Authorization", user.auth).send({ showtimeId: showtime.id, seatIds: [seats[0]!.id, seats[1]!.id] }).expect(201);
+    await book(user.auth, showtime.id, [seats[0]!.id, seats[1]!.id]);
 
     // from/to are read in the cinema's timezone when cinemaId is given.
     const summary = await api()

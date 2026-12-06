@@ -20,9 +20,13 @@ enum SeatType {
   COUPLE
 }
 
+/// PENDING = seats held during checkout (until expires_at), ACTIVE = confirmed booking,
+/// CANCELLED = cancelled by the user/admin, EXPIRED = hold ran out before checkout.
 enum ReservationStatus {
+  PENDING
   ACTIVE
   CANCELLED
+  EXPIRED
 }
 
 model User {
@@ -179,11 +183,14 @@ model Reservation {
   id          Int               @id @default(autoincrement())
   userId      Int               @map("user_id")
   showtimeId  Int               @map("showtime_id")
-  status      ReservationStatus @default(ACTIVE)
+  status      ReservationStatus @default(PENDING)
   totalPrice  Decimal           @map("total_price") @db.Decimal(10, 2)
   /// Snapshot of seat labels (e.g. ["A1","A2"]) so cancelled reservations still show what was booked.
   seatLabels  String[]          @map("seat_labels")
   createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz
+  /// When a PENDING hold runs out
+  expiresAt   DateTime?         @map("expires_at") @db.Timestamptz
+  confirmedAt DateTime?         @map("confirmed_at") @db.Timestamptz
   cancelledAt DateTime?         @map("cancelled_at") @db.Timestamptz
   user        User              @relation(fields: [userId], references: [id], onDelete: Restrict)
   showtime    Showtime          @relation(fields: [showtimeId], references: [id], onDelete: Restrict)
@@ -191,13 +198,14 @@ model Reservation {
 
   @@index([userId])
   @@index([showtimeId, status])
+  @@index([status, expiresAt])
   @@map("reservations")
 }
 
-/// One row per seat held by an ACTIVE reservation.
+/// One row per seat held by a PENDING (hold) or ACTIVE (confirmed) reservation.
 /// UNIQUE(showtime_id, seat_id) is what makes double-booking impossible: if two requests race
-/// for the same seat, the database rejects the second insert. Rows are deleted on cancellation,
-/// which frees the seat again.
+/// for the same seat, the database rejects the second insert. Rows are deleted on cancellation
+/// and when a hold expires, which frees the seat again.
 model ReservationSeat {
   id            Int         @id @default(autoincrement())
   reservationId Int         @map("reservation_id")

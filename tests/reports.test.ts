@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { prisma } from "../src/db.js";
-import { api, makeHall, makeMovie, makeShowtime, makeUser } from "./helpers.js";
+import { api, book, makeHall, makeMovie, makeShowtime, makeUser } from "./helpers.js";
 
 afterAll(() => prisma.$disconnect());
 
@@ -15,8 +15,8 @@ describe("admin reporting", () => {
     const startsAt = new Date(Date.UTC(2030, 0, 15, 18, 0, 0));
     const showtime = await makeShowtime({ hallId: hall.id, movieId: movie.id, startsAt, price: 12.5 });
 
-    await api().post("/api/reservations").set("Authorization", user.auth).send({ showtimeId: showtime.id, seatIds: [seats[0]!.id, seats[1]!.id, seats[2]!.id] }).expect(201);
-    const toCancel = await api().post("/api/reservations").set("Authorization", user.auth).send({ showtimeId: showtime.id, seatIds: [seats[3]!.id] }).expect(201);
+    await book(user.auth, showtime.id, [seats[0]!.id, seats[1]!.id, seats[2]!.id]);
+    const toCancel = await book(user.auth, showtime.id, [seats[3]!.id]);
     await api().post(`/api/reservations/${toCancel.body.id}/cancel`).set("Authorization", user.auth).expect(200);
 
     const perShowtime = await api()

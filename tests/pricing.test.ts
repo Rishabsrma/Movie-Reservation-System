@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { prisma } from "../src/db.js";
-import { api, makeCinema, makeMovie, makeShowtime, makeUser } from "./helpers.js";
+import { api, book, makeCinema, makeMovie, makeShowtime, makeUser } from "./helpers.js";
 
 afterAll(() => prisma.$disconnect());
 
@@ -107,11 +107,7 @@ describe("seat prices", () => {
     const seat = (label: string) => map.body.rows.flatMap((r: { seats: object[] }) => r.seats).find((s: { label: string }) => s.label === label);
     expect(seat("B2")).toMatchObject({ type: "VIP", price: "16", available: true });
 
-    const booked = await api()
-      .post("/api/reservations")
-      .set("Authorization", user.auth)
-      .send({ showtimeId: showtime.id, seatIds: [seat("A2").id, seat("B2").id, seat("A1").id] })
-      .expect(201);
+    const booked = await book(user.auth, showtime.id, [seat("A2").id, seat("B2").id, seat("A1").id]);
     expect(booked.body.totalPrice).toBe("28");
     expect(booked.body.seats.map((s: { price: string; seat: { type: string } }) => [s.seat.type, s.price])).toEqual(
       expect.arrayContaining([["STANDARD", "12"], ["VIP", "16"], ["ACCESSIBLE", "0"]]),

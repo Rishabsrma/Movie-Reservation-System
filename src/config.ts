@@ -53,6 +53,10 @@ const EnvSchema = z
 
     // Business rules
     SHOWTIME_BUFFER_MINUTES: z.coerce.number().int().min(0).default(15),
+    /** How long seats stay held during checkout before they are released. */
+    HOLD_MINUTES: z.coerce.number().int().min(1).max(60).default(10),
+    /** Most unexpired holds one user may have at once (across showtimes), to stop seat hoarding. */
+    MAX_HOLDS_PER_USER: z.coerce.number().int().min(1).max(20).default(3),
   })
   .superRefine((env, ctx) => {
     if (env.CACHE_DRIVER === "redis" && !env.REDIS_URL) {

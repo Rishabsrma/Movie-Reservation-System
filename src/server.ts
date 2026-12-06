@@ -3,6 +3,8 @@ import { cacheDriver, config } from "./config.js";
 import { prisma } from "./db.js";
 import { logger } from "./lib/logger.js";
 import { closeRedis } from "./lib/redis.js";
+import { closeLive } from "./lib/live.js";
+import { sweepExpiredHolds } from "./services/reservations.js";
 import { purgeExpiredTokens } from "./services/sessions.js";
 
 const app = createApp();
@@ -26,6 +28,15 @@ const purgeTimer = setInterval(
 );
 purgeTimer.unref();
 
+// Release seats from checkout holds that ran out and tell open seat maps. (Expired holds already
+// stop blocking seats the moment they expire; this cleans them up.)
+const holdTimer = setInterval(() => {
+  sweepExpiredHolds()
+    .then((expired) => expired.length && logger.info(`Released ${expired.length} expired seat holds`))
+    .catch((err) => logger.error({ err }, "Failed to release expired holds"));
+}, 30_000);
+holdTimer.unref();
+
 let shuttingDown = false;
 async function shutdown(signal: string) {
   if (shuttingDown) return;
@@ -34,6 +45,7 @@ async function shutdown(signal: string) {
   // Stop accepting new connections, let in-flight requests finish, then close the DB pool and Redis.
   const forceExit = setTimeout(() => process.exit(1), 10_000);
   forceExit.unref();
+  void closeLive(); // end live seat-map streams so they don't keep the server open
   server.close(async () => {
     await Promise.all([prisma.$disconnect(), closeRedis()]);
     process.exit(0);

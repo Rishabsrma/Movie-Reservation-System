@@ -4,8 +4,9 @@ import { prisma, Prisma } from "../db.js";
  * Reporting queries are written in SQL. They aggregate across several tables, and SQL
  * is the clearest way to express them.
  *
- * Revenue / tickets come from reservation_seats: it only holds seats of ACTIVE reservations
- * (rows are deleted on cancellation) and stores the price paid per seat.
+ * Revenue / tickets come from reservation_seats of ACTIVE (confirmed) reservations, which store
+ * the price paid per seat. Seats that are only on hold during checkout are not counted, and
+ * cancelled bookings have no rows left.
  * Capacity = number of seats in the showtime's hall.
  * Every report can be narrowed to one cinema; days are counted in each cinema's local timezone.
  */
@@ -66,6 +67,7 @@ export function showtimeReport({ from, to }: DateRange, { movieId, cinemaId }: R
     LEFT JOIN LATERAL (
       SELECT COUNT(*) AS tickets, SUM(rs.price) AS revenue
       FROM reservation_seats rs
+      JOIN reservations r ON r.id = rs.reservation_id AND r.status = 'ACTIVE'
       WHERE rs.showtime_id = s.id
     ) sold ON TRUE
     WHERE s.starts_at >= ${from} AND s.starts_at < ${to}
@@ -129,7 +131,9 @@ export async function summaryReport({ from, to }: DateRange, { cinemaId }: Pick<
       FROM showtimes s
       JOIN halls h ON h.id = s.hall_id
       JOIN cinemas c ON c.id = h.cinema_id
-      LEFT JOIN reservation_seats rs ON rs.showtime_id = s.id
+      LEFT JOIN (
+        reservation_seats rs JOIN reservations r ON r.id = rs.reservation_id AND r.status = 'ACTIVE'
+      ) ON rs.showtime_id = s.id
       WHERE s.starts_at >= ${from} AND s.starts_at < ${to}
       ${cinemaFilter(cinemaId)}
       GROUP BY s.id, h.cinema_id, c.timezone
@@ -149,7 +153,8 @@ export async function summaryReport({ from, to }: DateRange, { cinemaId }: Pick<
     prisma.$queryRaw<ReservationCountsRow[]>`
       SELECT
         COUNT(*) FILTER (WHERE r.status = 'ACTIVE')::int    AS "activeReservations",
-        COUNT(*) FILTER (WHERE r.status = 'CANCELLED')::int AS "cancelledReservations"
+        -- cancelled bookings only, not holds that were released before checkout
+        COUNT(*) FILTER (WHERE r.status = 'CANCELLED' AND r.confirmed_at IS NOT NULL)::int AS "cancelledReservations"
       FROM reservations r
       JOIN showtimes s ON s.id = r.showtime_id
       JOIN halls h ON h.id = s.hall_id

@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { prisma } from "../src/db.js";
-import { api, hoursFromNow, makeHall, makeMovie, makeShowtime, makeUser } from "./helpers.js";
+import { api, book, hoursFromNow, makeHall, makeMovie, makeShowtime, makeUser } from "./helpers.js";
 
 afterAll(() => prisma.$disconnect());
 
@@ -16,11 +16,7 @@ describe("reserving seats", () => {
     const { seats, showtime } = await setup();
     const { auth } = await makeUser();
 
-    const res = await api()
-      .post("/api/reservations")
-      .set("Authorization", auth)
-      .send({ showtimeId: showtime.id, seatIds: [seats[1]!.id, seats[0]!.id] })
-      .expect(201);
+    const res = await book(auth, showtime.id, [seats[1]!.id, seats[0]!.id]);
     expect(res.body.status).toBe("ACTIVE");
     expect(res.body.totalPrice).toBe("25");
     expect(res.body.seatLabels).toEqual(["A1", "A2"]);
@@ -116,7 +112,7 @@ describe("viewing and cancelling", () => {
     await api().post("/api/reservations").set("Authorization", me.auth).send({ showtimeId: upcoming.showtime.id, seatIds: [upcoming.seats[0]!.id] }).expect(201);
     await api().post("/api/reservations").set("Authorization", other.auth).send({ showtimeId: upcoming.showtime.id, seatIds: [upcoming.seats[1]!.id] }).expect(201);
     await prisma.reservation.create({
-      data: { userId: me.user.id, showtimeId: past.showtime.id, totalPrice: 12.5, seatLabels: ["A1"] },
+      data: { userId: me.user.id, showtimeId: past.showtime.id, status: "ACTIVE", confirmedAt: new Date(), totalPrice: 12.5, seatLabels: ["A1"] },
     });
 
     const all = await api().get("/api/reservations/me").set("Authorization", me.auth).expect(200);
@@ -154,6 +150,8 @@ describe("viewing and cancelling", () => {
       data: {
         userId: me.user.id,
         showtimeId: showtime.id,
+        status: "ACTIVE",
+        confirmedAt: new Date(),
         totalPrice: 12.5,
         seatLabels: ["A1"],
         seats: { create: [{ showtimeId: showtime.id, seatId: seats[0]!.id, price: 12.5 }] },

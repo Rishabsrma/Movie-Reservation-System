@@ -46,7 +46,7 @@ async function resolveRange(q: z.infer<typeof RangeQuery>) {
 adminRouter.get("/reservations", async (req, res) => {
   const q = parse(
     Pagination.extend(RangeQuery.shape).extend({
-      status: z.enum(["ACTIVE", "CANCELLED"]).optional(),
+      status: z.enum(["PENDING", "ACTIVE", "CANCELLED", "EXPIRED"]).optional(),
       showtimeId: z.coerce.number().int().positive().optional(),
       movieId: z.coerce.number().int().positive().optional(),
       userId: z.coerce.number().int().positive().optional(),
