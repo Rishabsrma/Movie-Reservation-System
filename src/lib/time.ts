@@ -91,3 +91,18 @@ export function addDays(date: string, days: number): string {
   const d = parseDate(date);
   return new Date(Date.UTC(d.year, d.month - 1, d.day + days)).toISOString().slice(0, 10);
 }
+
+/** Local wall-clock details of an instant: minutes after midnight and whether it's a weekend (Sat/Sun). */
+export function zonedClock(instant: Date, timeZone: string): { minutes: number; weekend: boolean } {
+  const p = zonedParts(instant, timeZone);
+  const weekday = new Date(Date.UTC(p.year, p.month - 1, p.day)).getUTCDay(); // 0 = Sunday
+  return { minutes: p.hour * 60 + p.minute, weekend: weekday === 0 || weekday === 6 };
+}
+
+/** "17:30" -> 1050 minutes after midnight, and back. */
+export const parseClock = (hhmm: string) => {
+  const [h, m] = hhmm.split(":").map(Number) as [number, number];
+  return h * 60 + m;
+};
+export const formatClock = (minutes: number) =>
+  `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;

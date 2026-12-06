@@ -3,17 +3,19 @@ import { config } from "../config.js";
 import { cache } from "../lib/cache.js";
 import { badRequest, conflict, notFound } from "../lib/http-error.js";
 import { isConstraintViolation } from "../lib/db-errors.js";
+import { SEAT_TYPES, defaultShowtimePrice, seatPrice, surchargeMap } from "../lib/pricing.js";
 
 const OVERLAP_CONSTRAINT = "showtimes_no_overlap_per_hall";
 
 type Tx = Prisma.TransactionClient;
+type SeatType = (typeof SEAT_TYPES)[number];
 
 /** Hall + the cinema it belongs to: how a showtime's location is shown everywhere in the API. */
 export const hallSummary = {
   select: {
     id: true,
     name: true,
-    cinema: { select: { id: true, name: true, city: true, timezone: true } },
+    cinema: { select: { id: true, name: true, city: true, timezone: true, currency: true } },
   },
 } satisfies Prisma.HallDefaultArgs;
 
@@ -59,22 +61,23 @@ async function withOverlapGuard<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-export async function createShowtime(input: { movieId: number; hallId: number; startsAt: Date; price: number }) {
+export async function createShowtime(input: { movieId: number; hallId: number; startsAt: Date; price?: number }) {
   if (input.startsAt.getTime() <= Date.now()) throw badRequest("Showtime must start in the future");
 
   const showtime = await withOverlapGuard(() =>
     prisma.$transaction(async (tx) => {
       const movie = await tx.movie.findUnique({ where: { id: input.movieId } });
       if (!movie) throw notFound("Movie");
-      const hall = await tx.hall.findUnique({ where: { id: input.hallId } });
+      const hall = await tx.hall.findUnique({ where: { id: input.hallId }, include: { cinema: true } });
       if (!hall) throw notFound("Hall");
+      const price = input.price ?? defaultShowtimePrice(hall.cinema, input.startsAt);
 
       const endsAt = computeEndsAt(input.startsAt, movie.durationMinutes);
       const clash = await findOverlap(tx, input.hallId, input.startsAt, endsAt);
       if (clash) throw overlapError(clash);
 
       return tx.showtime.create({
-        data: { movieId: input.movieId, hallId: input.hallId, startsAt: input.startsAt, endsAt, price: input.price },
+        data: { movieId: input.movieId, hallId: input.hallId, startsAt: input.startsAt, endsAt, price },
         include: { movie: true, hall: hallSummary },
       });
     }),
@@ -135,15 +138,26 @@ export function getShowtimeDetails(id: number) {
   );
 }
 
-/** Seat layout of a hall, grouped by row (cached: it only changes when the hall does). */
+/**
+ * Seat layout of a hall, grouped by row, plus its cinema's seat-type surcharges.
+ * Cached: it only changes when the hall or cinema does.
+ */
 function getHallLayout(hallId: number) {
   return cache.wrap(["venues"], `layout:${hallId}`, async () => {
-    const seats = await prisma.seat.findMany({ where: { hallId }, orderBy: [{ row: "asc" }, { number: "asc" }] });
-    const rows = new Map<string, { id: number; number: number; label: string }[]>();
+    const [seats, hall] = await Promise.all([
+      prisma.seat.findMany({ where: { hallId }, orderBy: [{ row: "asc" }, { number: "asc" }] }),
+      prisma.hall.findUniqueOrThrow({ where: { id: hallId }, select: { cinema: { select: { seatPrices: true } } } }),
+    ]);
+    const rows = new Map<string, { id: number; number: number; label: string; type: SeatType }[]>();
     for (const seat of seats) {
-      rows.set(seat.row, [...(rows.get(seat.row) ?? []), { id: seat.id, number: seat.number, label: `${seat.row}${seat.number}` }]);
+      const entry = { id: seat.id, number: seat.number, label: `${seat.row}${seat.number}`, type: seat.type };
+      rows.set(seat.row, [...(rows.get(seat.row) ?? []), entry]);
     }
-    return { capacity: seats.length, rows: [...rows].map(([row, rowSeats]) => ({ row, seats: rowSeats })) };
+    return {
+      capacity: seats.length,
+      surcharges: surchargeMap(hall.cinema.seatPrices),
+      rows: [...rows].map(([row, rowSeats]) => ({ row, seats: rowSeats })),
+    };
   });
 }
 
@@ -171,6 +185,8 @@ export async function getSeatMap(showtimeId: number) {
     prisma.reservationSeat.findMany({ where: { showtimeId }, select: { seatId: true } }),
   ]);
   const takenIds = new Set(taken.map((t) => t.seatId));
+  const priceOf = (type: SeatType) => seatPrice(showtime.price, layout.surcharges[type]);
+  const typesInHall = [...new Set(layout.rows.flatMap((r) => r.seats.map((s) => s.type)))];
 
   return {
     showtime: {
@@ -184,9 +200,11 @@ export async function getSeatMap(showtimeId: number) {
     },
     capacity: layout.capacity,
     available: layout.capacity - takenIds.size,
+    /** Price per seat type in this hall, e.g. { STANDARD: "12", VIP: "16" } */
+    prices: Object.fromEntries(typesInHall.map((type) => [type, priceOf(type)])),
     rows: layout.rows.map(({ row, seats }) => ({
       row,
-      seats: seats.map((seat) => ({ ...seat, available: !takenIds.has(seat.id) })),
+      seats: seats.map((seat) => ({ ...seat, price: priceOf(seat.type), available: !takenIds.has(seat.id) })),
     })),
   };
 }

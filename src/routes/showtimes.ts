@@ -22,7 +22,8 @@ const ShowtimeBody = z.object({
   movieId: z.number().int().positive(),
   hallId: z.number().int().positive(),
   startsAt: z.coerce.date(),
-  price: z.number().min(0).max(10_000).multipleOf(0.01),
+  /** Optional: defaults to the cinema's matinee / evening / weekend price for that start time. */
+  price: z.number().min(0).max(10_000).multipleOf(0.01).optional(),
 });
 const ShowtimeUpdateBody = ShowtimeBody.pick({ startsAt: true, price: true }).partial();
 
@@ -129,7 +130,7 @@ showtimesRouter.get("/:id/seats", async (req, res) => {
   res.json(await getSeatMap(id));
 });
 
-/** POST /api/showtimes { movieId, hallId, startsAt, price } (admin) */
+/** POST /api/showtimes { movieId, hallId, startsAt, price? } (admin) */
 showtimesRouter.post("/", requireAuth, requireAdmin, async (req, res) => {
   const body = parse(ShowtimeBody, req.body);
   res.status(201).json(await createShowtime(body));

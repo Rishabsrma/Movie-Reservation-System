@@ -6,7 +6,9 @@
 import "dotenv/config";
 import { prisma } from "../src/db.js";
 import { hashPassword } from "../src/lib/auth.js";
-import { generateSeats } from "../src/lib/seats.js";
+import type { Cinema, SeatType } from "../src/generated/prisma/client.js";
+import { defaultShowtimePrice } from "../src/lib/pricing.js";
+import { generateSeats, type SeatLayout } from "../src/lib/seats.js";
 import { addDays, zonedDate, zonedTimeToUtc } from "../src/lib/time.js";
 import { computeEndsAt } from "../src/services/showtimes.js";
 
@@ -15,32 +17,76 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? "";
 
 const GENRES = ["Action", "Comedy", "Drama", "Sci-Fi", "Horror", "Animation", "Thriller", "Romance"];
 
-const CINEMAS = [
+interface HallSpec extends SeatLayout {
+  name: string;
+  rows: number;
+  seatsPerRow: number;
+}
+
+const CINEMAS: {
+  details: {
+    name: string;
+    city: string;
+    address: string;
+    timezone: string;
+    currency: string;
+    matineePrice: number;
+    eveningPrice: number;
+    eveningStartsAt: number;
+    weekendSurcharge: number;
+  };
+  seatPrices: Partial<Record<SeatType, number>>;
+  halls: HallSpec[];
+}[] = [
   {
-    name: "Central Picture House",
-    city: "London",
-    address: "12 Market Street",
-    timezone: "Europe/London",
+    details: {
+      name: "Central Picture House",
+      city: "London",
+      address: "12 Market Street",
+      timezone: "Europe/London",
+      currency: "GBP",
+      matineePrice: 9,
+      eveningPrice: 12.5,
+      eveningStartsAt: 17 * 60,
+      weekendSurcharge: 2,
+    },
+    seatPrices: { VIP: 4, COUPLE: 12 },
     halls: [
-      { name: "Hall 1", rows: 8, seatsPerRow: 12 },
-      { name: "Hall 2", rows: 6, seatsPerRow: 10 },
+      { name: "Hall 1", rows: 8, seatsPerRow: 12, vipRows: ["F", "G"], coupleRows: ["H"], accessibleSeats: ["A1", "A2", "A11", "A12"] },
+      { name: "Hall 2", rows: 6, seatsPerRow: 10, vipRows: ["F"], accessibleSeats: ["A1", "A10"] },
     ],
   },
   {
-    name: "Riverside Screens",
-    city: "London",
-    address: "4 Embankment Walk",
-    timezone: "Europe/London",
-    halls: [{ name: "Screen A", rows: 7, seatsPerRow: 10 }],
+    details: {
+      name: "Riverside Screens",
+      city: "London",
+      address: "4 Embankment Walk",
+      timezone: "Europe/London",
+      currency: "GBP",
+      matineePrice: 8,
+      eveningPrice: 11,
+      eveningStartsAt: 18 * 60,
+      weekendSurcharge: 1.5,
+    },
+    seatPrices: { VIP: 3 },
+    halls: [{ name: "Screen A", rows: 7, seatsPerRow: 10, vipRows: ["G"], accessibleSeats: ["A1", "A2"] }],
   },
   {
-    name: "Liberty Cinema",
-    city: "New York",
-    address: "250 Hudson Avenue",
-    timezone: "America/New_York",
+    details: {
+      name: "Liberty Cinema",
+      city: "New York",
+      address: "250 Hudson Avenue",
+      timezone: "America/New_York",
+      currency: "USD",
+      matineePrice: 12,
+      eveningPrice: 16,
+      eveningStartsAt: 17 * 60,
+      weekendSurcharge: 3,
+    },
+    seatPrices: { VIP: 5, COUPLE: 15 },
     halls: [
-      { name: "Hall 1", rows: 10, seatsPerRow: 14 },
-      { name: "Hall 2", rows: 6, seatsPerRow: 8 },
+      { name: "Hall 1", rows: 10, seatsPerRow: 14, vipRows: ["H", "I"], coupleRows: ["J"], accessibleSeats: ["A1", "A2", "A13", "A14"] },
+      { name: "Hall 2", rows: 6, seatsPerRow: 8, accessibleSeats: ["A1"] },
     ],
   },
 ];
@@ -88,23 +134,35 @@ async function main() {
 
   // Cinemas + halls + seats
   const placeholder = await prisma.cinema.findUnique({ where: { name: PLACEHOLDER_CINEMA } });
-  if (placeholder && !(await prisma.cinema.findUnique({ where: { name: CINEMAS[0]!.name } }))) {
+  if (placeholder && !(await prisma.cinema.findUnique({ where: { name: CINEMAS[0]!.details.name } }))) {
     // Turn the migration's placeholder into the first demo cinema, keeping its halls and showtimes.
-    const { halls: _, ...details } = CINEMAS[0]!;
-    await prisma.cinema.update({ where: { id: placeholder.id }, data: details });
+    await prisma.cinema.update({ where: { id: placeholder.id }, data: CINEMAS[0]!.details });
   }
 
-  const halls: { id: number; timezone: string }[] = [];
-  for (const c of CINEMAS) {
-    const { halls: hallSpecs, ...details } = c;
-    const cinema = await prisma.cinema.upsert({ where: { name: c.name }, update: {}, create: details });
+  const halls: { id: number; cinema: Cinema }[] = [];
+  for (const { details, seatPrices, halls: hallSpecs } of CINEMAS) {
+    // Prices are (re)applied on every run; everything else is only created if missing.
+    const cinema = await prisma.cinema.upsert({ where: { name: details.name }, update: details, create: details });
+    for (const [seatType, surcharge] of Object.entries(seatPrices) as [SeatType, number][]) {
+      await prisma.seatTypePrice.upsert({
+        where: { cinemaId_seatType: { cinemaId: cinema.id, seatType } },
+        update: { surcharge },
+        create: { cinemaId: cinema.id, seatType, surcharge },
+      });
+    }
+
     for (const h of hallSpecs) {
-      const hall =
-        (await prisma.hall.findUnique({ where: { cinemaId_name: { cinemaId: cinema.id, name: h.name } } })) ??
-        (await prisma.hall.create({
-          data: { cinemaId: cinema.id, name: h.name, seats: { create: generateSeats(h.rows, h.seatsPerRow) } },
-        }));
-      halls.push({ id: hall.id, timezone: cinema.timezone });
+      const seats = generateSeats(h.rows, h.seatsPerRow, h);
+      let hall = await prisma.hall.findUnique({ where: { cinemaId_name: { cinemaId: cinema.id, name: h.name } } });
+      if (!hall) {
+        hall = await prisma.hall.create({ data: { cinemaId: cinema.id, name: h.name, seats: { create: seats } } });
+      } else if (!(await prisma.seat.count({ where: { hallId: hall.id, type: { not: "STANDARD" } } }))) {
+        // Hall from an older seed (all standard seats): give it this layout's seat types.
+        for (const s of seats.filter((s) => s.type !== "STANDARD")) {
+          await prisma.seat.updateMany({ where: { hallId: hall.id, row: s.row, number: s.number }, data: { type: s.type } });
+        }
+      }
+      halls.push({ id: hall.id, cinema });
     }
   }
 
@@ -131,12 +189,12 @@ async function main() {
   let rotation = 0;
   for (const hall of halls) {
     if (await prisma.showtime.count({ where: { hallId: hall.id, startsAt: { gt: now } } })) continue;
-    const today = zonedDate(now, hall.timezone);
+    const today = zonedDate(now, hall.cinema.timezone);
     for (let d = 0; d < DAYS_AHEAD; d++) {
       const [year, month, day] = addDays(today, d).split("-").map(Number) as [number, number, number];
       for (const slot of LOCAL_SLOTS) {
         const hour = Math.floor(slot);
-        const startsAt = zonedTimeToUtc({ year, month, day, hour, minute: (slot - hour) * 60 }, hall.timezone);
+        const startsAt = zonedTimeToUtc({ year, month, day, hour, minute: (slot - hour) * 60 }, hall.cinema.timezone);
         if (startsAt <= now) continue;
         const movie = movies[rotation++ % movies.length]!;
         await prisma.showtime.create({
@@ -145,7 +203,7 @@ async function main() {
             hallId: hall.id,
             startsAt,
             endsAt: computeEndsAt(startsAt, movie.durationMinutes),
-            price: slot >= 18 ? 14.5 : 10,
+            price: defaultShowtimePrice(hall.cinema, startsAt),
           },
         });
         created++;

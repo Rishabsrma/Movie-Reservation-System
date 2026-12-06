@@ -12,6 +12,14 @@ enum Role {
   ADMIN
 }
 
+/// STANDARD, VIP, ACCESSIBLE (wheelchair space) or COUPLE (one double seat for two people).
+enum SeatType {
+  STANDARD
+  VIP
+  ACCESSIBLE
+  COUPLE
+}
+
 enum ReservationStatus {
   ACTIVE
   CANCELLED
@@ -87,13 +95,23 @@ model MovieGenre {
 /// A cinema (venue) in a city. `timezone` is an IANA name (e.g. "Europe/London"): times are stored
 /// in UTC, and the cinema's timezone decides which local calendar day a showtime belongs to.
 model Cinema {
-  id        Int      @id @default(autoincrement())
-  name      String   @unique
-  city      String
-  address   String
-  timezone  String
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
-  halls     Hall[]
+  id               Int             @id @default(autoincrement())
+  name             String          @unique
+  city             String
+  address          String
+  timezone         String
+  /// ISO 4217 code, e.g. GBP or USD
+  currency         String          @default("USD")
+  /// Default ticket prices, used when a showtime is scheduled without a price.
+  matineePrice     Decimal         @default(9) @map("matinee_price") @db.Decimal(10, 2)
+  eveningPrice     Decimal         @default(12) @map("evening_price") @db.Decimal(10, 2)
+  /// Local time from which the evening price applies, in minutes after midnight (1020 = 17:00).
+  eveningStartsAt  Int             @default(1020) @map("evening_starts_at")
+  /// Added to the default price on Saturdays and Sundays (local time).
+  weekendSurcharge Decimal         @default(0) @map("weekend_surcharge") @db.Decimal(10, 2)
+  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz
+  halls            Hall[]
+  seatPrices       SeatTypePrice[]
 
   @@index([city])
   @@map("cinemas")
@@ -111,11 +129,24 @@ model Hall {
   @@map("halls")
 }
 
+/// Extra amount a cinema charges for a seat type on top of the showtime price (can be negative).
+/// Seat types without a row cost the showtime price.
+model SeatTypePrice {
+  cinemaId  Int      @map("cinema_id")
+  seatType  SeatType @map("seat_type")
+  surcharge Decimal  @db.Decimal(10, 2)
+  cinema    Cinema   @relation(fields: [cinemaId], references: [id], onDelete: Cascade)
+
+  @@id([cinemaId, seatType])
+  @@map("seat_type_prices")
+}
+
 model Seat {
   id               Int               @id @default(autoincrement())
   hallId           Int               @map("hall_id")
   row              String
   number           Int
+  type             SeatType          @default(STANDARD)
   hall             Hall              @relation(fields: [hallId], references: [id], onDelete: Cascade)
   reservationSeats ReservationSeat[]
 

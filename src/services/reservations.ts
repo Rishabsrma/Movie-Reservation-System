@@ -1,6 +1,7 @@
 import { prisma, Prisma } from "../db.js";
 import { badRequest, conflict, notFound } from "../lib/http-error.js";
 import { isUniqueViolation } from "../lib/db-errors.js";
+import { seatPrice, surchargeMap } from "../lib/pricing.js";
 import { hallSummary } from "./showtimes.js";
 
 export const MAX_SEATS_PER_RESERVATION = 10;
@@ -18,7 +19,7 @@ const reservationInclude = {
       hall: hallSummary,
     },
   },
-  seats: { select: { seat: { select: { id: true, row: true, number: true } } } },
+  seats: { select: { price: true, seat: { select: { id: true, row: true, number: true, type: true } } } },
 } satisfies Prisma.ReservationInclude;
 
 /**
@@ -35,7 +36,10 @@ export async function createReservation(userId: number, showtimeId: number, seat
 
   try {
     return await prisma.$transaction(async (tx) => {
-      const showtime = await tx.showtime.findUnique({ where: { id: showtimeId } });
+      const showtime = await tx.showtime.findUnique({
+        where: { id: showtimeId },
+        include: { hall: { select: { cinema: { select: { seatPrices: true } } } } },
+      });
       if (!showtime) throw notFound("Showtime");
       if (showtime.startsAt.getTime() <= Date.now()) throw badRequest("This showtime has already started");
 
@@ -62,14 +66,16 @@ export async function createReservation(userId: number, showtimeId: number, seat
         });
       }
 
-      const price = showtime.price;
+      // Each seat costs the showtime price plus its seat type's surcharge (read fresh, never cached).
+      const surcharges = surchargeMap(showtime.hall.cinema.seatPrices);
+      const priced = seats.map((s) => ({ seat: s, price: seatPrice(showtime.price, surcharges[s.type]) }));
       return tx.reservation.create({
         data: {
           userId,
           showtimeId,
-          totalPrice: price.mul(seats.length),
+          totalPrice: priced.reduce((sum, p) => sum.add(p.price), new Prisma.Decimal(0)),
           seatLabels: seats.map((s) => `${s.row}${s.number}`),
-          seats: { create: seats.map((s) => ({ showtimeId, seatId: s.id, price })) },
+          seats: { create: priced.map((p) => ({ showtimeId, seatId: p.seat.id, price: p.price })) },
         },
         include: reservationInclude,
       });
