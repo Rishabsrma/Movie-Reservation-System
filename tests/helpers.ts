@@ -23,14 +23,14 @@ export async function makeUser(role: "USER" | "ADMIN" = "USER") {
 }
 
 /** Creates a cinema through the API (UTC unless another IANA timezone is given). */
-export async function makeCinema(opts: { timezone?: string; city?: string } = {}) {
+export async function makeCinema(opts: { timezone?: string; city?: string } & Record<string, unknown> = {}) {
   const admin = await makeUser("ADMIN");
   const res = await api()
     .post("/api/cinemas")
     .set("Authorization", admin.auth)
-    .send({ name: unique("Cinema"), city: opts.city ?? "Testville", address: "1 Test Road", timezone: opts.timezone ?? "UTC" })
+    .send({ name: unique("Cinema"), address: "1 Test Road", ...opts, city: opts.city ?? "Testville", timezone: opts.timezone ?? "UTC" })
     .expect(201);
-  return res.body as { id: number; name: string; city: string; timezone: string };
+  return res.body as { id: number; name: string; city: string; timezone: string; currency: string };
 }
 
 /** Creates a hall (and its seats) through the API, in a new cinema unless cinemaId is given. */
