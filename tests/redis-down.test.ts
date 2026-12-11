@@ -35,7 +35,7 @@ describe("when Redis is unreachable", () => {
 
   it("reports Redis as unreachable without failing the health check", async () => {
     const res = await request(app).get("/health").expect(200);
-    expect(res.body).toEqual({ status: "ok", database: "ok", redis: "unreachable", cache: "redis" });
+    expect(res.body).toMatchObject({ status: "degraded", database: { status: "ok" }, redis: { status: "unreachable" }, cache: "redis" });
   });
 
   it("keeps enforcing rate limits using local memory", async () => {

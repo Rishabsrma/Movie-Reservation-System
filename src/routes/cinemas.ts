@@ -5,6 +5,7 @@ import { cache, markCache } from "../lib/cache.js";
 import { conflict, notFound } from "../lib/http-error.js";
 import { SEAT_TYPES, surchargeMap } from "../lib/pricing.js";
 import { formatClock, isValidTimeZone, parseClock } from "../lib/time.js";
+import { apiDoc } from "../lib/openapi.js";
 import { IdParam, parse } from "../lib/validate.js";
 import { requireAdmin, requireAuth } from "../middleware/auth.js";
 
@@ -37,8 +38,22 @@ const CinemaBody = z.object({
   weekendSurcharge: Surcharge.optional(),
   /** Extra charge per seat type, e.g. { "VIP": 4, "COUPLE": 12 } */
   seatPrices: z.partialRecord(z.enum(SEAT_TYPES), Surcharge).optional(),
+}).meta({
+  example: {
+    name: "Riverside Screens",
+    city: "London",
+    address: "1 Riverside Walk",
+    timezone: "Europe/London",
+    currency: "GBP",
+    matineePrice: 9,
+    eveningPrice: 12.5,
+    eveningStartsAt: "17:00",
+    weekendSurcharge: 2,
+    seatPrices: { VIP: 4, COUPLE: 10 },
+  },
 });
 const CinemaUpdateBody = CinemaBody.partial();
+const CityFilter = z.object({ city: z.string().trim().min(1).max(100).optional() });
 
 const cinemaSummary = {
   _count: { select: { halls: true } },
@@ -64,9 +79,15 @@ async function assertNameFree(name: string, exceptId?: number) {
   if (clash) throw conflict(`Cinema "${clash.name}" already exists`);
 }
 
+apiDoc({
+  method: "get", path: "/api/cinemas", tag: "Cinemas", access: "public",
+  summary: "List cinemas",
+  query: CityFilter,
+  responses: { 200: "Cinemas with pricing and hall counts" },
+});
 /** GET /api/cinemas?city= (public) */
 cinemasRouter.get("/", async (req, res) => {
-  const q = parse(z.object({ city: z.string().trim().min(1).max(100).optional() }), req.query);
+  const q = parse(CityFilter, req.query);
   const city = q.city?.toLowerCase();
   const cinemas = await cache.wrap(["venues"], `cinemas:${city ?? "*"}`, async () => {
     const rows = await prisma.cinema.findMany({
@@ -79,6 +100,11 @@ cinemasRouter.get("/", async (req, res) => {
   res.json(markCache(res, cinemas));
 });
 
+apiDoc({
+  method: "get", path: "/api/cinemas/:id", tag: "Cinemas", access: "public",
+  summary: "One cinema with its halls",
+  responses: { 200: "The cinema, its pricing and halls with capacity" },
+});
 /** GET /api/cinemas/:id (public): cinema with its halls and their capacity */
 cinemasRouter.get("/:id", async (req, res) => {
   const { id } = parse(IdParam, req.params);
@@ -99,6 +125,14 @@ cinemasRouter.get("/:id", async (req, res) => {
   res.json(cinema);
 });
 
+apiDoc({
+  method: "post", path: "/api/cinemas", tag: "Cinemas", access: "admin",
+  summary: "Add a cinema",
+  description: "timezone is an IANA name such as Europe/London. Prices are used for showtimes scheduled without one.",
+  body: CinemaBody,
+  responses: { 201: "The new cinema" },
+  errors: [409],
+});
 /**
  * POST /api/cinemas (admin)
  * { name, city, address, timezone, currency?, matineePrice?, eveningPrice?, eveningStartsAt?, weekendSurcharge?, seatPrices? }
@@ -114,6 +148,14 @@ cinemasRouter.post("/", requireAuth, requireAdmin, async (req, res) => {
   res.status(201).json(shapeCinema(cinema));
 });
 
+apiDoc({
+  method: "patch", path: "/api/cinemas/:id", tag: "Cinemas", access: "admin",
+  summary: "Update a cinema",
+  description: "Price changes only affect future bookings. seatPrices only changes the seat types it names.",
+  body: CinemaUpdateBody,
+  responses: { 200: "The updated cinema" },
+  errors: [409],
+});
 /**
  * PATCH /api/cinemas/:id (admin).
  * Price changes apply to future bookings only (each booking keeps the price it was made at).
@@ -144,6 +186,13 @@ cinemasRouter.patch("/:id", requireAuth, requireAdmin, async (req, res) => {
   res.json(shapeCinema(cinema));
 });
 
+apiDoc({
+  method: "delete", path: "/api/cinemas/:id", tag: "Cinemas", access: "admin",
+  summary: "Delete a cinema",
+  description: "Only once all its halls are deleted.",
+  responses: { 204: "Deleted" },
+  errors: [409],
+});
 /** DELETE /api/cinemas/:id (admin). Only allowed once all its halls are deleted. */
 cinemasRouter.delete("/:id", requireAuth, requireAdmin, async (req, res) => {
   const { id } = parse(IdParam, req.params);
