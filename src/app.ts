@@ -4,10 +4,10 @@ import cors from "cors";
 import express from "express";
 import helmet from "helmet";
 import { pinoHttp } from "pino-http";
-import { cacheDriver, config } from "./config.js";
-import { prisma } from "./db.js";
+import swaggerUi from "swagger-ui-express";
+import { config } from "./config.js";
 import { logger } from "./lib/logger.js";
-import { redisStatus } from "./lib/redis.js";
+import { openApiDocument } from "./lib/openapi.js";
 import { errorHandler, notFoundHandler } from "./middleware/error.js";
 import { apiLimiter } from "./middleware/rate-limit.js";
 import { adminRouter } from "./routes/admin.js";
@@ -15,6 +15,7 @@ import { authRouter } from "./routes/auth.js";
 import { cinemasRouter } from "./routes/cinemas.js";
 import { genresRouter } from "./routes/genres.js";
 import { hallsRouter } from "./routes/halls.js";
+import { healthRouter } from "./routes/health.js";
 import { moviesRouter } from "./routes/movies.js";
 import { reservationsRouter } from "./routes/reservations.js";
 import { showtimesRouter } from "./routes/showtimes.js";
@@ -38,7 +39,8 @@ export function createApp() {
         res.setHeader("X-Request-Id", id);
         return id;
       },
-      autoLogging: { ignore: (req) => req.url === "/health" },
+      // Skip noise: health probes and the API docs page's static files.
+      autoLogging: { ignore: (req) => /^\/(health|docs)(\/|$|\?)/.test(req.url ?? "") },
       // Keep request logs to the essentials (no headers, so no tokens or cookies).
       serializers: {
         req: (req: { id: unknown; method: string; url: string; remoteAddress?: string }) => ({
@@ -79,25 +81,35 @@ export function createApp() {
   app.use(express.json({ limit: "100kb" }));
   app.use(cookieParser());
 
-  /**
-   * Liveness + readiness. The database is required (503 if it's down, so Docker/orchestrators
-   * restart us); Redis is optional, so it's reported but never fails the check.
-   */
-  app.get("/health", async (_req, res) => {
-    const [database, redis] = await Promise.all([
-      prisma.$queryRaw`SELECT 1`.then(
-        () => "ok" as const,
-        () => "unreachable" as const,
-      ),
-      redisStatus(),
-    ]);
-    res.status(database === "ok" ? 200 : 503).json({
-      status: database === "ok" ? "ok" : "error",
-      database,
-      redis,
-      cache: cacheDriver,
+  app.use("/health", healthRouter);
+
+  // API docs: the OpenAPI document (generated from the Zod schemas the routes validate with)
+  // and Swagger UI to browse and try it. Swagger UI needs its own scripts, styles and images,
+  // so it gets a looser CSP than the JSON API (still same-origin only).
+  if (config.API_DOCS) {
+    app.get("/openapi.json", (_req, res) => {
+      res.json(openApiDocument());
     });
-  });
+    app.use(
+      "/docs",
+      helmet.contentSecurityPolicy({
+        useDefaults: false,
+        directives: {
+          defaultSrc: ["'self'"],
+          styleSrc: ["'self'", "'unsafe-inline'"],
+          imgSrc: ["'self'", "data:"],
+          connectSrc: ["'self'"],
+          objectSrc: ["'none'"],
+          frameAncestors: ["'none'"],
+        },
+      }),
+      swaggerUi.serve,
+      swaggerUi.setup(openApiDocument(), {
+        customSiteTitle: "Movie Reservation API",
+        swaggerOptions: { persistAuthorization: true, tryItOutEnabled: true },
+      }),
+    );
+  }
 
   app.use("/api", apiLimiter);
   app.use("/api/auth", authRouter);

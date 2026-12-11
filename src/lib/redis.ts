@@ -35,17 +35,6 @@ export function getRedis(): Redis | undefined {
   return client;
 }
 
-/** "disabled" (no REDIS_URL), "ok" or "unreachable". Used by the health check. */
-export async function redisStatus(): Promise<"disabled" | "ok" | "unreachable"> {
-  const redis = getRedis();
-  if (!redis) return "disabled";
-  try {
-    return (await redis.ping()) === "PONG" ? "ok" : "unreachable";
-  } catch {
-    return "unreachable";
-  }
-}
-
 export async function closeRedis(): Promise<void> {
   if (!client) return;
   const c = client;

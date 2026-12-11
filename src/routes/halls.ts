@@ -4,6 +4,7 @@ import { prisma } from "../db.js";
 import { cache, markCache } from "../lib/cache.js";
 import { badRequest, conflict, notFound } from "../lib/http-error.js";
 import { SEAT_TYPES } from "../lib/pricing.js";
+import { apiDoc } from "../lib/openapi.js";
 import { IdParam, parse } from "../lib/validate.js";
 import { requireAdmin, requireAuth } from "../middleware/auth.js";
 import { MAX_ROWS, generateSeats, parseSeatLabel } from "../lib/seats.js";
@@ -21,6 +22,8 @@ const HallBody = z.object({
   vipRows: z.array(RowName).max(MAX_ROWS).optional(),
   coupleRows: z.array(RowName).max(MAX_ROWS).optional(),
   accessibleSeats: z.array(SeatLabel).max(100).optional(),
+}).meta({
+  example: { cinemaId: 1, name: "Screen 4", rows: 8, seatsPerRow: 12, vipRows: ["G"], coupleRows: ["H"], accessibleSeats: ["A1", "A2"] },
 });
 
 const SeatTypeBody = z.object({
@@ -28,11 +31,19 @@ const SeatTypeBody = z.object({
   type: z.enum(SEAT_TYPES),
 });
 
+const CinemaFilter = z.object({ cinemaId: z.coerce.number().int().positive().optional() });
+
 const cinemaSelect = { select: { id: true, name: true, city: true, timezone: true } } as const;
 
+apiDoc({
+  method: "get", path: "/api/halls", tag: "Halls", access: "public",
+  summary: "List halls",
+  query: CinemaFilter,
+  responses: { 200: "Halls with their cinema and capacity" },
+});
 /** GET /api/halls?cinemaId= (public) */
 hallsRouter.get("/", async (req, res) => {
-  const q = parse(z.object({ cinemaId: z.coerce.number().int().positive().optional() }), req.query);
+  const q = parse(CinemaFilter, req.query);
   const halls = await cache.wrap(["venues"], `halls:${q.cinemaId ?? "*"}`, async () => {
     const rows = await prisma.hall.findMany({
       where: { cinemaId: q.cinemaId },
@@ -44,6 +55,11 @@ hallsRouter.get("/", async (req, res) => {
   res.json(markCache(res, halls));
 });
 
+apiDoc({
+  method: "get", path: "/api/halls/:id", tag: "Halls", access: "public",
+  summary: "One hall with its seats",
+  responses: { 200: "The hall and every seat with its type" },
+});
 /** GET /api/halls/:id (public): hall with its full seat list */
 hallsRouter.get("/:id", async (req, res) => {
   const { id } = parse(IdParam, req.params);
@@ -61,6 +77,14 @@ hallsRouter.get("/:id", async (req, res) => {
   res.json(hall);
 });
 
+apiDoc({
+  method: "post", path: "/api/halls", tag: "Halls", access: "admin",
+  summary: "Add a hall",
+  description: "Generates the seats: rows A.. with seatsPerRow each. vipRows, coupleRows and accessibleSeats set seat types.",
+  body: HallBody,
+  responses: { 201: "The new hall" },
+  errors: [404, 409],
+});
 /**
  * POST /api/halls (admin). Creates the hall and its seats.
  * { cinemaId, name, rows, seatsPerRow, vipRows?: ["E"], coupleRows?: ["H"], accessibleSeats?: ["A1"] }
@@ -84,6 +108,13 @@ hallsRouter.post("/", requireAuth, requireAdmin, async (req, res) => {
   res.status(201).json({ ...rest, capacity: _count.seats });
 });
 
+apiDoc({
+  method: "patch", path: "/api/halls/:id/seats", tag: "Halls", access: "admin",
+  summary: "Change seat types",
+  description: "Existing bookings keep the price they were made at.",
+  body: SeatTypeBody,
+  responses: { 200: "The updated seats" },
+});
 /**
  * PATCH /api/halls/:id/seats { seats: ["A1", "A2"], type: "ACCESSIBLE" } (admin)
  * Changes seat types. Existing bookings keep the price they were made at.
@@ -107,6 +138,13 @@ hallsRouter.patch("/:id/seats", requireAuth, requireAdmin, async (req, res) => {
   res.json({ updated: seats.length, type: body.type });
 });
 
+apiDoc({
+  method: "delete", path: "/api/halls/:id", tag: "Halls", access: "admin",
+  summary: "Delete a hall",
+  description: "Only when it has no showtimes.",
+  responses: { 204: "Deleted" },
+  errors: [409],
+});
 /** DELETE /api/halls/:id (admin). Only allowed when the hall has no showtimes. */
 hallsRouter.delete("/:id", requireAuth, requireAdmin, async (req, res) => {
   const { id } = parse(IdParam, req.params);

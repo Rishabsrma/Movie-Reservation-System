@@ -4,6 +4,7 @@ import { isProduction } from "../config.js";
 import { prisma } from "../db.js";
 import { burnPasswordCheck, hashPassword, publicUser, verifyPassword } from "../lib/auth.js";
 import { badRequest, conflict, notFound, unauthorized } from "../lib/http-error.js";
+import { apiDoc } from "../lib/openapi.js";
 import { parse } from "../lib/validate.js";
 import { currentUserId, requireAuth } from "../middleware/auth.js";
 import { loginLimiter, signupLimiter } from "../middleware/rate-limit.js";
@@ -51,10 +52,12 @@ const SignupBody = z.object({
   name: z.string().trim().min(1).max(100),
 });
 
-const LoginBody = z.object({
-  email: Email,
-  password: z.string().min(1).max(1024),
-});
+const LoginBody = z
+  .object({
+    email: Email,
+    password: z.string().min(1).max(1024),
+  })
+  .meta({ example: { email: "user@cinema.local", password: "User@12345" } }); // the seeded demo user
 
 const RefreshBody = z.object({ refreshToken: z.string().min(1).max(512).optional() }).optional();
 
@@ -81,6 +84,14 @@ function presentedRefreshToken(req: Request): string | undefined {
   return fromCookie ?? parse(RefreshBody, req.body)?.refreshToken;
 }
 
+apiDoc({
+  method: "post", path: "/api/auth/signup", tag: "Auth", access: "public",
+  summary: "Create an account",
+  description: "Always creates a regular USER. Returns tokens like login. Rate limited per IP.",
+  body: SignupBody,
+  responses: { 201: "{ user, accessToken, refreshToken, refreshTokenExpiresAt }; the refresh token is also set as an httpOnly cookie" },
+  errors: [409],
+});
 /** POST /api/auth/signup: create a regular user account. */
 authRouter.post("/signup", signupLimiter, async (req, res) => {
   const body = parse(SignupBody, req.body);
@@ -96,6 +107,14 @@ authRouter.post("/signup", signupLimiter, async (req, res) => {
   sendTokens(res, 201, publicUser(user), await createSession(user, clientInfo(req)));
 });
 
+apiDoc({
+  method: "post", path: "/api/auth/login", tag: "Auth", access: "public",
+  summary: "Log in",
+  description: "Rate limited per IP. Paste the accessToken into Authorize to try the other endpoints.",
+  body: LoginBody,
+  responses: { 200: "{ user, accessToken, refreshToken, refreshTokenExpiresAt }; the refresh token is also set as an httpOnly cookie" },
+  errors: [401],
+});
 /** POST /api/auth/login: exchange email + password for an access token and a refresh token. */
 authRouter.post("/login", loginLimiter, async (req, res) => {
   const body = parse(LoginBody, req.body);
@@ -110,6 +129,14 @@ authRouter.post("/login", loginLimiter, async (req, res) => {
   sendTokens(res, 200, publicUser(user), await createSession(user, clientInfo(req)));
 });
 
+apiDoc({
+  method: "post", path: "/api/auth/refresh", tag: "Auth", access: "public",
+  summary: "Get a new access token",
+  description: "Uses the refresh token from the cookie (browsers) or the body (other clients). Refresh tokens are single use: a new one is returned, and reusing an old one ends the whole session family.",
+  body: RefreshBody,
+  responses: { 200: "New tokens, as for login" },
+  errors: [401],
+});
 /** POST /api/auth/refresh: get a new access token (and a new refresh token). */
 authRouter.post("/refresh", async (req, res) => {
   const token = presentedRefreshToken(req);
@@ -125,6 +152,13 @@ authRouter.post("/refresh", async (req, res) => {
   }
 });
 
+apiDoc({
+  method: "post", path: "/api/auth/logout", tag: "Auth", access: "public",
+  summary: "Log out this session",
+  description: "Uses the refresh token from the cookie or the body.",
+  body: RefreshBody,
+  responses: { 204: "Logged out" },
+});
 /** POST /api/auth/logout: end this session. */
 authRouter.post("/logout", async (req, res) => {
   const token = presentedRefreshToken(req);
@@ -133,6 +167,11 @@ authRouter.post("/logout", async (req, res) => {
   res.status(204).end();
 });
 
+apiDoc({
+  method: "post", path: "/api/auth/logout-all", tag: "Auth", access: "user",
+  summary: "Log out of all devices",
+  responses: { 204: "All sessions ended" },
+});
 /** POST /api/auth/logout-all: end every session of the current user (all devices). */
 authRouter.post("/logout-all", requireAuth, async (req, res) => {
   await revokeAllUserSessions(currentUserId(req));
@@ -140,6 +179,13 @@ authRouter.post("/logout-all", requireAuth, async (req, res) => {
   res.status(204).end();
 });
 
+apiDoc({
+  method: "post", path: "/api/auth/change-password", tag: "Auth", access: "user",
+  summary: "Change password",
+  description: "Needs the current password. Ends all other sessions and returns fresh tokens for this one.",
+  body: ChangePasswordBody,
+  responses: { 200: "New tokens, as for login" },
+});
 /** POST /api/auth/change-password: requires the current password; logs out all other sessions. */
 authRouter.post("/change-password", requireAuth, loginLimiter, async (req, res) => {
   const body = parse(ChangePasswordBody, req.body);
@@ -157,6 +203,11 @@ authRouter.post("/change-password", requireAuth, loginLimiter, async (req, res) 
   sendTokens(res, 200, publicUser(user), await createSession(user, clientInfo(req)));
 });
 
+apiDoc({
+  method: "get", path: "/api/auth/me", tag: "Auth", access: "user",
+  summary: "The logged-in user",
+  responses: { 200: "{ id, email, name, role, createdAt }" },
+});
 /** GET /api/auth/me: the logged-in user's profile. */
 authRouter.get("/me", requireAuth, async (req, res) => {
   const user = await prisma.user.findUnique({ where: { id: currentUserId(req) } });

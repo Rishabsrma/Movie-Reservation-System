@@ -4,6 +4,7 @@ import { prisma, Prisma } from "../db.js";
 import { cache, markCache } from "../lib/cache.js";
 import { onSeatChange, trackStream, type SeatChange } from "../lib/live.js";
 import { notFound } from "../lib/http-error.js";
+import { apiDoc } from "../lib/openapi.js";
 import { zonedDate, zonedDayRange } from "../lib/time.js";
 import { DateString, IdParam, parse } from "../lib/validate.js";
 import { requireAdmin, requireAuth } from "../middleware/auth.js";
@@ -23,11 +24,19 @@ export const showtimesRouter = Router();
 const ShowtimeBody = z.object({
   movieId: z.number().int().positive(),
   hallId: z.number().int().positive(),
-  startsAt: z.coerce.date(),
+  startsAt: z.coerce.date().meta({ format: "date-time", example: "2027-01-15T19:30:00Z" }),
   /** Optional: defaults to the cinema's matinee / evening / weekend price for that start time. */
   price: z.number().min(0).max(10_000).multipleOf(0.01).optional(),
 });
 const ShowtimeUpdateBody = ShowtimeBody.pick({ startsAt: true, price: true }).partial();
+const ScheduleQuery = z.object({
+  date: DateString.optional().meta({ description: "YYYY-MM-DD, local to each cinema; defaults to today there" }),
+  cinemaId: z.coerce.number().int().positive().optional(),
+  city: z.string().trim().min(1).max(100).optional(),
+  movieId: z.coerce.number().int().positive().optional(),
+  genreId: z.coerce.number().int().positive().optional(),
+  includePast: z.stringbool().default(false).meta({ description: "Include today's showtimes that have already started" }),
+});
 
 /** One day's schedule for some cinemas. Cached; seat availability is added live per request. */
 async function loadSchedule(windows: Prisma.ShowtimeWhereInput[], movieId?: number, genreId?: number) {
@@ -55,6 +64,14 @@ async function loadSchedule(windows: Prisma.ShowtimeWhereInput[], movieId?: numb
   }));
 }
 
+apiDoc({
+  method: "get", path: "/api/showtimes", tag: "Showtimes", access: "public",
+  summary: "What's on: movies and showtimes for a day",
+  description: "The date is a local calendar day at each cinema and defaults to today there. Each showtime includes live seatsAvailable.",
+  query: ScheduleQuery,
+  responses: { 200: "{ date, movies: [{ movie, showtimes }] }" },
+  errors: [404],
+});
 /**
  * GET /api/showtimes?date=YYYY-MM-DD&cinemaId=&city=&movieId=&genreId=  (public)
  * Movies showing on a given day, each with its showtimes and live seat availability.
@@ -62,17 +79,7 @@ async function loadSchedule(windows: Prisma.ShowtimeWhereInput[], movieId?: numb
  * Past showtimes of today are hidden unless includePast=true.
  */
 showtimesRouter.get("/", async (req, res) => {
-  const q = parse(
-    z.object({
-      date: DateString.optional(),
-      cinemaId: z.coerce.number().int().positive().optional(),
-      city: z.string().trim().min(1).max(100).optional(),
-      movieId: z.coerce.number().int().positive().optional(),
-      genreId: z.coerce.number().int().positive().optional(),
-      includePast: z.stringbool().default(false),
-    }),
-    req.query,
-  );
+  const q = parse(ScheduleQuery, req.query);
   const city = q.city?.toLowerCase();
 
   const { value: cinemas } = await cache.wrap(["venues"], `cinema-zones:${q.cinemaId ?? "*"}:${city ?? "*"}`, () =>
@@ -118,6 +125,11 @@ showtimesRouter.get("/", async (req, res) => {
   res.json({ date: days.size === 1 ? [...days][0] : (q.date ?? null), movies: [...byMovie.values()] });
 });
 
+apiDoc({
+  method: "get", path: "/api/showtimes/:id", tag: "Showtimes", access: "public",
+  summary: "Showtime details",
+  responses: { 200: "The showtime with its movie, hall and cinema" },
+});
 /** GET /api/showtimes/:id (public) */
 showtimesRouter.get("/:id", async (req, res) => {
   const { id } = parse(IdParam, req.params);
@@ -126,12 +138,25 @@ showtimesRouter.get("/:id", async (req, res) => {
   res.json(showtime);
 });
 
+apiDoc({
+  method: "get", path: "/api/showtimes/:id/seats", tag: "Showtimes", access: "public",
+  summary: "Seat map",
+  description: "Rows of seats with type, price and live availability, plus the price of each seat type.",
+  responses: { 200: "{ showtime, rows, prices }" },
+});
 /** GET /api/showtimes/:id/seats (public): seat map with live availability */
 showtimesRouter.get("/:id/seats", async (req, res) => {
   const { id } = parse(IdParam, req.params);
   res.json(await getSeatMap(id));
 });
 
+apiDoc({
+  method: "get", path: "/api/showtimes/:id/live", tag: "Showtimes", access: "public",
+  summary: "Live seat updates (Server-Sent Events)",
+  description: "Open with new EventSource(url). Sends a snapshot event { takenSeatIds } on connect, then a seats event { seatIds, available } whenever seats are held, booked, released or expire. Swagger UI can't display a stream; try it with curl -N.",
+  eventStream: true,
+  responses: { 200: "An event stream" },
+});
 /**
  * GET /api/showtimes/:id/live (public): live seat updates as Server-Sent Events.
  *
@@ -173,18 +198,40 @@ showtimesRouter.get("/:id/live", async (req, res) => {
   queued = null;
 });
 
+apiDoc({
+  method: "post", path: "/api/showtimes", tag: "Showtimes", access: "admin",
+  summary: "Schedule a showtime",
+  description: "price defaults to the cinema's matinee/evening/weekend price for that local start time. Rejected if it overlaps another showtime in the hall (including the cleaning buffer).",
+  body: ShowtimeBody,
+  responses: { 201: "The new showtime" },
+  errors: [404, 409],
+});
 /** POST /api/showtimes { movieId, hallId, startsAt, price? } (admin) */
 showtimesRouter.post("/", requireAuth, requireAdmin, async (req, res) => {
   const body = parse(ShowtimeBody, req.body);
   res.status(201).json(await createShowtime(body));
 });
 
+apiDoc({
+  method: "patch", path: "/api/showtimes/:id", tag: "Showtimes", access: "admin",
+  summary: "Move or re-price a showtime",
+  body: ShowtimeUpdateBody,
+  responses: { 200: "The updated showtime" },
+  errors: [409],
+});
 /** PATCH /api/showtimes/:id { startsAt?, price? } (admin) */
 showtimesRouter.patch("/:id", requireAuth, requireAdmin, async (req, res) => {
   const { id } = parse(IdParam, req.params);
   res.json(await updateShowtime(id, parse(ShowtimeUpdateBody, req.body)));
 });
 
+apiDoc({
+  method: "delete", path: "/api/showtimes/:id", tag: "Showtimes", access: "admin",
+  summary: "Delete a showtime",
+  description: "Only when it has no reservations.",
+  responses: { 204: "Deleted" },
+  errors: [409],
+});
 /** DELETE /api/showtimes/:id (admin). Only allowed when it has no reservations. */
 showtimesRouter.delete("/:id", requireAuth, requireAdmin, async (req, res) => {
   const { id } = parse(IdParam, req.params);

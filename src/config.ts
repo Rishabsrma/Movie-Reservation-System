@@ -44,6 +44,8 @@ const EnvSchema = z
     CORS_ORIGINS: csv.default(["http://localhost:5173"]),
     /** Number of reverse proxies in front of the app (Docker/nginx/load balancer), so client IPs are read correctly. */
     TRUST_PROXY: z.coerce.number().int().min(0).default(0),
+    /** Serve Swagger UI at /docs and the OpenAPI document at /openapi.json. */
+    API_DOCS: z.stringbool().default(true),
 
     // Rate limiting
     RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),

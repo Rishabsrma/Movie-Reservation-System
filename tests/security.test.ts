@@ -162,6 +162,6 @@ describe("HTTP hardening", () => {
 
   it("health check reports database status", async () => {
     const res = await api().get("/health").expect(200);
-    expect(res.body).toEqual({ status: "ok", database: "ok", redis: "disabled", cache: "none" });
+    expect(res.body).toMatchObject({ status: "ok", database: { status: "ok" }, redis: { status: "disabled" }, cache: "none" });
   });
 });
