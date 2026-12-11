@@ -2,6 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { prisma, Prisma } from "../db.js";
 import { cache, markCache } from "../lib/cache.js";
+import { onSeatChange, trackStream, type SeatChange } from "../lib/live.js";
 import { notFound } from "../lib/http-error.js";
 import { zonedDate, zonedDayRange } from "../lib/time.js";
 import { DateString, IdParam, parse } from "../lib/validate.js";
@@ -13,6 +14,7 @@ import {
   getShowtimeDetails,
   hallSummary,
   takenSeatCounts,
+  takenSeatIds,
   updateShowtime,
 } from "../services/showtimes.js";
 
@@ -128,6 +130,47 @@ showtimesRouter.get("/:id", async (req, res) => {
 showtimesRouter.get("/:id/seats", async (req, res) => {
   const { id } = parse(IdParam, req.params);
   res.json(await getSeatMap(id));
+});
+
+/**
+ * GET /api/showtimes/:id/live (public): live seat updates as Server-Sent Events.
+ *
+ *   event: snapshot   data: { "takenSeatIds": [..] }               (on connect / reconnect)
+ *   event: seats      data: { "seatIds": [..], "available": bool }  (whenever seats change)
+ *
+ * Browsers use it with `new EventSource(url)`, which reconnects automatically.
+ */
+showtimesRouter.get("/:id/live", async (req, res) => {
+  const { id } = parse(IdParam, req.params);
+  if (!(await getShowtimeDetails(id)).value) throw notFound("Showtime");
+
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no", // tell nginx-style proxies not to buffer the stream
+  });
+  const send = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+
+  // Subscribe before reading the snapshot so no change can slip through the gap; changes that
+  // arrive meanwhile are sent right after the snapshot (applying them twice is harmless).
+  let queued: SeatChange[] | null = [];
+  const unsubscribe = onSeatChange(id, (change) => {
+    if (queued) queued.push(change);
+    else send("seats", { seatIds: change.seatIds, available: change.available });
+  });
+  const untrack = trackStream(res);
+  const ping = setInterval(() => res.write(": ping\n\n"), 25_000); // keeps proxies from closing idle streams
+  req.on("close", () => {
+    clearInterval(ping);
+    unsubscribe();
+    untrack();
+  });
+
+  res.write("retry: 3000\n\n"); // reconnect after 3s if the connection drops
+  send("snapshot", { takenSeatIds: await takenSeatIds(id) });
+  for (const change of queued) send("seats", { seatIds: change.seatIds, available: change.available });
+  queued = null;
 });
 
 /** POST /api/showtimes { movieId, hallId, startsAt, price? } (admin) */
