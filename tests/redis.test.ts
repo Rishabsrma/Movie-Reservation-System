@@ -29,10 +29,15 @@ describe.skipIf(!TEST_REDIS_URL)("with a real Redis", () => {
     vi.stubEnv("AUTH_RATE_LIMIT_MAX", "2");
     const { createApp } = await import("../src/app.js");
     const { prisma } = await import("../src/db.js");
-    const { closeRedis } = await import("../src/lib/redis.js");
+    const { closeRedis, getRedis } = await import("../src/lib/redis.js");
     const { closeLive } = await import("../src/lib/live.js");
     helpers = await import("./helpers.js");
     app = createApp();
+
+    // The app's client connects in the background and refuses commands until it's connected
+    // (so it fails fast when Redis is down). Wait for it, or the first test races the connection.
+    const client = getRedis()!;
+    if (client.status !== "ready") await new Promise((resolve) => client.once("ready", resolve));
     cleanup = async () => {
       await closeLive();
       await closeRedis();
