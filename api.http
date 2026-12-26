@@ -4,8 +4,13 @@
 
 @base = http://localhost:3000/api
 
-### Health
-GET http://localhost:3000/health
+### Interactive docs: open http://localhost:3000/docs in a browser.
+
+### Health: is the API ready? (database and Redis, with latency)
+GET http://localhost:3000/health/ready
+
+### Liveness: is the process up?
+GET http://localhost:3000/health/live
 
 ### ───────────── Auth ─────────────
 
@@ -30,24 +35,61 @@ Content-Type: application/json
 { "email": "admin@cinema.local", "password": "Admin@12345" }
 
 ###
-@userToken = {{userLogin.response.body.token}}
-@adminToken = {{adminLogin.response.body.token}}
+@userToken = {{userLogin.response.body.accessToken}}
+@adminToken = {{adminLogin.response.body.accessToken}}
 
 ### Who am I?
 GET {{base}}/auth/me
 Authorization: Bearer {{userToken}}
 
+### Access tokens expire after 15 minutes. Get a new one with the refresh token
+### (browsers send it automatically as an httpOnly cookie; here we pass it in the body).
+# @name refreshed
+POST {{base}}/auth/refresh
+Content-Type: application/json
+
+{ "refreshToken": "{{userLogin.response.body.refreshToken}}" }
+
+### Change password (logs out all other sessions).
+### As written this returns 400 "must be different"; change newPassword to really change it.
+POST {{base}}/auth/change-password
+Content-Type: application/json
+Authorization: Bearer {{userToken}}
+
+{ "currentPassword": "User@12345", "newPassword": "User@12345" }
+
+### Log out this session
+POST {{base}}/auth/logout
+Content-Type: application/json
+
+{ "refreshToken": "{{refreshed.response.body.refreshToken}}" }
+
+### Log out of all devices
+POST {{base}}/auth/logout-all
+Authorization: Bearer {{userToken}}
+
 ### ───────────── Browse ─────────────
 
-### Movies (optionally ?search=orbit&genreId=1)
+### Cinemas (optionally ?city=London)
+# @name cinemas
+GET {{base}}/cinemas
+
+###
+@cinemaId = {{cinemas.response.body.$[0].id}}
+
+### One cinema with its halls
+GET {{base}}/cinemas/{{cinemaId}}
+
+### Movies (optionally ?search=orbit&genreId=1, or ?cinemaId= for what's on at one cinema)
 GET {{base}}/movies
 
 ### Genres
 GET {{base}}/genres
 
-### Movies + showtimes for a date (defaults to today, UTC)
+### Movies + showtimes at a cinema for a date (defaults to today in the cinema's timezone).
+### Also try ?city=London&date=YYYY-MM-DD to search every cinema in a city.
 # @name day
-GET {{base}}/showtimes
+GET {{base}}/showtimes?cinemaId={{cinemaId}}
 
 ###
 @showtimeId = {{day.response.body.movies[0].showtimes[0].id}}
@@ -56,9 +98,14 @@ GET {{base}}/showtimes
 # @name seatMap
 GET {{base}}/showtimes/{{showtimeId}}/seats
 
+### Live seat updates (Server-Sent Events). The stream stays open, so it's easier to watch from a terminal:
+###   curl -N http://localhost:3000/api/showtimes/<id>/live
+### then hold or cancel seats below and see the events arrive.
+GET {{base}}/showtimes/{{showtimeId}}/live
+
 ### ───────────── Reserve ─────────────
 
-### Reserve two seats (first two in row C)
+### Hold two seats (first two in row C) for 10 minutes
 # @name reserve
 POST {{base}}/reservations
 Content-Type: application/json
@@ -68,6 +115,10 @@ Authorization: Bearer {{userToken}}
   "showtimeId": {{showtimeId}},
   "seatIds": [{{seatMap.response.body.rows[2].seats[0].id}}, {{seatMap.response.body.rows[2].seats[1].id}}]
 }
+
+### Check out: confirm the hold (409 if it expired)
+POST {{base}}/reservations/{{reserve.response.body.id}}/confirm
+Authorization: Bearer {{userToken}}
 
 ### My upcoming reservations
 GET {{base}}/reservations/me?scope=upcoming
@@ -107,23 +158,65 @@ Authorization: Bearer {{adminToken}}
 
 { "description": "Updated description." }
 
-### Create a hall (seats generated: rows A-E x 8)
+### Create a cinema (timezone is an IANA name)
+# @name newCinema
+POST {{base}}/cinemas
+Content-Type: application/json
+Authorization: Bearer {{adminToken}}
+
+{
+  "name": "Harbour View Cinema",
+  "city": "Sydney",
+  "address": "8 Wharf Lane",
+  "timezone": "Australia/Sydney",
+  "currency": "AUD",
+  "matineePrice": 14,
+  "eveningPrice": 19,
+  "eveningStartsAt": "17:00",
+  "weekendSurcharge": 2,
+  "seatPrices": { "VIP": 6, "COUPLE": 15 }
+}
+
+### Update a cinema
+PATCH {{base}}/cinemas/{{newCinema.response.body.id}}
+Content-Type: application/json
+Authorization: Bearer {{adminToken}}
+
+{ "address": "10 Wharf Lane" }
+
+### Create a hall in that cinema (seats generated: rows A-E x 8, with VIP / couple rows and wheelchair spaces)
+# @name newHall
 POST {{base}}/halls
 Content-Type: application/json
 Authorization: Bearer {{adminToken}}
 
-{ "name": "Hall 3", "rows": 5, "seatsPerRow": 8 }
+{
+  "cinemaId": {{newCinema.response.body.id}},
+  "name": "Hall 1",
+  "rows": 5,
+  "seatsPerRow": 8,
+  "vipRows": ["D"],
+  "coupleRows": ["E"],
+  "accessibleSeats": ["A1", "A8"]
+}
 
-### Schedule a showtime (409 if it overlaps another in the same hall)
+### Change seat types
+PATCH {{base}}/halls/{{newHall.response.body.id}}/seats
+Content-Type: application/json
+Authorization: Bearer {{adminToken}}
+
+{ "seats": ["A2", "A7"], "type": "ACCESSIBLE" }
+
+### Schedule a showtime (409 if it overlaps another in the same hall).
+### Leave out "price" to use the cinema's matinee / evening / weekend price.
 POST {{base}}/showtimes
 Content-Type: application/json
 Authorization: Bearer {{adminToken}}
 
 {
   "movieId": {{newMovie.response.body.id}},
-  "hallId": 1,
-  "startsAt": "2030-01-01T09:00:00Z",
-  "price": 11.5
+  "hallId": {{newHall.response.body.id}},
+  "startsAt": "2030-01-01T09:00:00Z"
 }
 
 ### ───────────── Admin: users & reports ─────────────
@@ -139,7 +232,7 @@ Authorization: Bearer {{adminToken}}
 
 { "role": "ADMIN" }
 
-### All reservations (filters: status, showtimeId, movieId, userId, from, to)
+### All reservations (filters: status, showtimeId, movieId, cinemaId, userId, from, to)
 GET {{base}}/admin/reservations?status=ACTIVE
 Authorization: Bearer {{adminToken}}
 
@@ -147,6 +240,10 @@ Authorization: Bearer {{adminToken}}
 GET {{base}}/admin/reports/showtimes
 Authorization: Bearer {{adminToken}}
 
-### Summary: totals, by movie, by day
+### Summary: totals, by movie, by cinema, by day
 GET {{base}}/admin/reports/summary
+Authorization: Bearer {{adminToken}}
+
+### Summary for one cinema (from/to are read in its timezone)
+GET {{base}}/admin/reports/summary?cinemaId={{cinemaId}}
 Authorization: Bearer {{adminToken}}
